@@ -1233,9 +1233,49 @@ reported as parse/compile errors, never silently mis-run.
   `Int`s wraps at 32 bits as Scala's does (`foldRight`'s accumulator is its
   second parameter, and `fold` when seed and elements agree); it used to
   widen silently past `Int.MaxValue`.
+- **A companion object's implicit members are in its type's implicit scope.**
+  `object Monoid { implicit val intM: Monoid[Int] = … }` (or `given intM:
+  Monoid[Int] = …`) satisfies a `using Monoid[Int]` / `implicit m:
+  Monoid[Int]` clause anywhere, as `Monoid.intM`; it used to be looked up as a
+  bare `intM` in the caller and arrive as `null`. An `implicit val ord:
+  Ordering[C]` in `C`'s companion is `C`'s default ordering for `sorted`,
+  `max` and `min`, and the companion is initialized up front so the sorts see
+  it. Resolution is by declared type text, so an implicit in an UNRELATED
+  object is found too, where Scala would not look there.
+- **Methods take what a `def` takes: defaults, named arguments and `using`
+  clauses.** `o.f(1)`, `k.g(b = 2, a = 4)`, `k.n()` and an unqualified call
+  inside the class or object (`add(n, times = 2)`, `twice(3)` with a `using`
+  clause) place named arguments, splice defaults and supply the implicit
+  clause on a member of an `object`, of a receiver whose class is known
+  statically, or — for a named argument — of any receiver when every user
+  declaration of the name agrees on its parameters. A curried call that leaves
+  a whole clause to its defaults merges (`f(1)()`, `f(1)(5)`, `k.m(1)()`), and
+  a default that reads an earlier clause's parameter (`def f(a: Int)(b: Int =
+  a * 3)`) or a member of the method's owner (`def h(x: Int = base)`) sees the
+  callee's parameter or `this.base` rather than a caller binding of the same
+  name.
+- **SAM conversion.** A function literal where a user trait with exactly one
+  abstract method is expected (`val s: Show[Int] = x => …`, a lambda passed
+  to a `Show[Int]` parameter or stored in a `List[Show[Int]]`) answers that
+  method by applying itself, alongside real implementations of the trait. The
+  JDK functional interfaces (`Runnable.run`, `Comparator.compare`,
+  `Supplier.get`, `Predicate.test`, `Consumer.accept`, `applyAsInt` and kin)
+  work the same way.
 
 ## Not implemented (parse errors / unresolved today)
 
+- **A member call's later clause after a defaulted parameter.** The parser
+  folds a member call's clauses into one argument list (`xs.foldLeft(0)(f)`),
+  so `k.m(1)(7)` on `def m(x: Int, y: Int = 2)(z: Int = …)` hands `7` to `y`
+  where Scala hands it to `z`. A `def` call keeps its clauses (`f(1)(7)` is
+  right), and so does a member call whose clauses are all written in full or
+  whose trailing clause is empty (`k.m(1)()`).
+- **A converted function literal answers only the SAM's abstract method.** A
+  CONCRETE member of the SAM trait (`trait Combine { def combine(x: Int, y:
+  Int): Int; def twice(x: Int) = combine(x, x) }`) called on a lambda that was
+  converted to it is `not a member`, and so is a pattern or `isInstanceOf`
+  test against the trait; a real implementation of the trait answers all of
+  them.
 - **An empty argument list applied to a parameterless member's result.**
   `fs.head()` on a `List[() => Int]` is `fs.head.apply()` in Scala, because
   `head` declares no parameter list; here the parser does not record whether a
@@ -1620,9 +1660,7 @@ reported as parse/compile errors, never silently mis-run.
   lookups, 4000 `updated`s, two traversals and 1000 removals: 242.6G-242.8G on
   the sorted vector, 41.4G on the tree. The MUTABLE `TreeSet`/`TreeMap` still
   keep a sorted vector, so how many times their key function runs is not the
-  library's), and
-  SAM conversion of a lambda to a user trait (`val s: Show[Double] = (t:
-  Double) => …` then `s.show(x)`).
+  library's).
 - **An integer's box is kept only where it is WIDENED to `Any` with a static
   type the compiler knows.** Every integer is one `i64`, so the box
   (`java.lang.Integer`/`Long`/`Short`/`Byte`) is recorded at the widening:

@@ -402,7 +402,13 @@ Implemented and checked against the reference `scala`:
   any order (`f(y = 1, x = 2)`), repeated parameters (`def f(xs: Int*)`, which
   arrive as the `ArraySeq` Scala hands a varargs method), and by-name parameters
   (`def f(x: => Int)`, passed as a thunk and re-evaluated at every use — so an
-  argument that is never read never runs).
+  argument that is never read never runs). Class and object METHODS take the
+  same defaults, named arguments and `using` clauses as a `def`, and a default
+  reads the callee's earlier-clause parameters and its owner's members
+  (`def h(x: Int = base)`), not the caller's bindings.
+- **SAM conversion** — a function literal where a single-abstract-method user
+  trait or a JDK functional interface (`Runnable`, `Comparator`, `Supplier`, …)
+  is expected answers that method by applying itself.
 - **`break` / `breakable`** — `scala.util.control.Breaks`, lowered the way the
   library implements it: `break()` raises a `BreakControl` that `breakable`
   catches. A `finally` between the two still runs, a `catch { case e: Exception }`
