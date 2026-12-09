@@ -262,6 +262,12 @@ struct Compiler {
     /// `val`s. Each has an `Obj$clinit` subroutine and an `Obj$init` flag, and
     /// every access from outside the object runs [`Compiler::emit_object_guard`].
     lazy_objects: HashSet<String>,
+    /// The abstract method of every user trait that has exactly one — a SAM
+    /// type, which a function literal converts to (`val s: Show[Int] = x =>
+    /// …`). A call of one of these names on a receiver that turns out to be a
+    /// function value at run time is that function's application (see
+    /// [`crate::host::SAM_PREFIX`]).
+    sam_methods: HashSet<String>,
     /// Whether the body currently being emitted is a LAMBDA body. A `return`
     /// there is non-local (it belongs to the enclosing `def`), so it lowers to
     /// `NLR_RAISE` + the unwind walk rather than a frame-local `ReturnValue`.
@@ -502,7 +508,7 @@ fn compile_inner(prog: &Program, debug: bool) -> Result<Chunk, String> {
         .iter()
         .map(|f| (f.name.clone(), f.params.len()))
         .collect();
-    let func_sig = prog
+    let mut func_sig: HashMap<String, (Vec<String>, Vec<ParamSig>, usize)> = prog
         .functions
         .iter()
         .map(|f| {
@@ -876,6 +882,28 @@ fn compile_inner(prog: &Program, debug: bool) -> Result<Chunk, String> {
                 .or_insert(m.params.len());
         }
     }
+    // Every member `def` that is not overloaded, keyed by its `Owner$m`
+    // subroutine name, joins the signature tables a `def` call is adapted from,
+    // so a METHOD call gets the same named arguments, defaults and implicit
+    // clauses (see [`Compiler::member_call_key`]). No `def` name contains a `$`,
+    // so the keys cannot collide with a top-level function.
+    let mut member_type_params: Vec<(String, Vec<String>)> = Vec::new();
+    let members = classes
+        .iter()
+        .map(|cd| (&cd.name, &cd.methods))
+        .chain(objects.iter().map(|od| (&od.name, &od.methods)));
+    for (owner, methods) in members {
+        for m in methods {
+            let key = method_sub_name(owner, &m.name);
+            if overloads.contains_key(&key) {
+                continue;
+            }
+            func_sig
+                .entry(key.clone())
+                .or_insert_with(|| (m.params.clone(), m.sig.clone(), m.captured));
+            member_type_params.push((key, m.type_params.clone()));
+        }
+    }
 
     let mut c = Compiler {
         b: ChunkBuilder::new(),
@@ -907,7 +935,7 @@ fn compile_inner(prog: &Program, debug: bool) -> Result<Chunk, String> {
         entry_value_captures: entry_value_captures(&prog.main),
         classes: class_meta,
         objects: obj_meta,
-        companions,
+        companions: companions.clone(),
         method_index,
         overloads,
         member_arity,
@@ -936,6 +964,7 @@ fn compile_inner(prog: &Program, debug: bool) -> Result<Chunk, String> {
             .functions
             .iter()
             .map(|f| (f.name.clone(), f.type_params.clone()))
+            .chain(member_type_params)
             .collect(),
         has_user_tostring: classes
             .iter()
@@ -967,9 +996,39 @@ fn compile_inner(prog: &Program, debug: bool) -> Result<Chunk, String> {
         has_try: program_any(prog, &classes, &objects, body_has_try)
             || program_any(prog, &classes, &objects, body_has_lambda_return),
         has_explicit_ordering: program_any(prog, &classes, &objects, body_has_explicit_ordering),
+        sam_methods: classes
+            .iter()
+            .filter(|c| c.is_trait)
+            .filter_map(|c| {
+                match c
+                    .methods
+                    .iter()
+                    .filter(|m| m.is_abstract)
+                    .collect::<Vec<_>>()[..]
+                {
+                    [m] => Some(m.name.clone()),
+                    _ => None,
+                }
+            })
+            .collect(),
         lazy_objects: objects
             .iter()
             .filter(|o| !o.body.iter().all(is_literal_val))
+            // An object holding an implicit `Ordering[C]` — `C`'s companion,
+            // whose `ord` is in `C`'s implicit scope — is initialized up front:
+            // the sorts read the default ordering from a run-time registry its
+            // initializer fills, where Scala reaches `C.ord` (and so runs the
+            // initializer) through the implicit argument itself.
+            .filter(|o| {
+                let src = o
+                    .name
+                    .strip_suffix('$')
+                    .filter(|c| companions.contains_key(*c));
+                let prefix = format!("{}.", src.unwrap_or(&o.name));
+                !prog.implicits.iter().any(|(n, t)| {
+                    n.starts_with(&prefix) && crate::parser::ordering_elem(t).is_some()
+                })
+            })
             .map(|o| o.name.clone())
             .collect(),
         in_lambda: false,
@@ -2921,6 +2980,94 @@ impl Compiler {
 
     /// The companion object a `Pt.m` selects: `Some("Pt$")` when `recv` is the
     /// bare name of a class whose companion declares `m` as a `def` or `val`.
+    /// The `Owner$m` signature key of the user member `recv.name` resolves to,
+    /// when this frontend can tell which declaration that is.
+    ///
+    /// A singleton receiver names its object. A receiver of a statically known
+    /// user class names the first declaration along that class's
+    /// linearization. Any other receiver — the class is only known at run time
+    /// — answers only when EVERY user declaration of `name` agrees on its
+    /// parameter list, because the adaptation is fixed here, before dispatch.
+    /// A built-in receiver answers `None`.
+    fn member_call_key(&self, recv: &Expr, name: &str, named: bool) -> Option<String> {
+        if let Expr::Var(o) = recv {
+            if let Some(meta) = self.objects.get(o) {
+                let key = method_sub_name(o, name);
+                return (meta.methods.contains(name) && self.func_sig.contains_key(&key))
+                    .then_some(key);
+            }
+        }
+        let owners: Vec<&String> = self.classes.keys().chain(self.objects.keys()).collect();
+        match self.static_type_name(recv) {
+            Some(t) => {
+                let meta = self.classes.get(&t)?;
+                std::iter::once(&t)
+                    .chain(meta.supers.iter())
+                    .map(|o| method_sub_name(o, name))
+                    .find(|k| self.func_sig.contains_key(k))
+            }
+            // Short of arguments, an untyped receiver may as well be a library
+            // value whose own method shares the name (`xs.take(2)` beside a
+            // user `def take(n: Int, m: Int = 0)`); only a NAMED argument,
+            // which no library call here accepts, says it is a user member.
+            None if !named => None,
+            None => {
+                let keys: Vec<String> = owners
+                    .into_iter()
+                    .map(|o| method_sub_name(o, name))
+                    .filter(|k| self.func_sig.contains_key(k))
+                    .collect();
+                let first = keys.first()?;
+                let (p0, s0, _) = &self.func_sig[first];
+                keys.iter()
+                    .all(|k| {
+                        let (p, s, _) = &self.func_sig[k];
+                        p == p0 && s == s0
+                    })
+                    .then(|| first.clone())
+            }
+        }
+    }
+
+    /// A call on the user member `key` (an `Owner$m` signature) written with
+    /// named arguments, or short of its declared parameters: the adaptation a
+    /// `def` call gets — named arguments placed, defaults spliced, the implicit
+    /// clause supplied — then the call re-lowered on `recv` with the full list.
+    ///
+    /// `None` when there is nothing to adapt, and for a call this cannot
+    /// complete — a method VALUE (`xs.map(o.f)`), or a curried clause applied
+    /// later — which keeps its old lowering.
+    fn adapt_member_call(
+        &mut self,
+        key: &str,
+        recv: &Expr,
+        name: &str,
+        args: &[Expr],
+        line: u32,
+    ) -> Option<Result<(), String>> {
+        let (params, _, captured) = &self.func_sig[key];
+        let visible = params.len() - captured;
+        let named = args.iter().any(|a| matches!(a, Expr::NamedArg { .. }));
+        if !named && args.len() >= visible {
+            return None;
+        }
+        let (adapted, defaulted) = self
+            .adapt_args(key, args, line)
+            .ok()
+            .filter(|(adapted, _)| adapted.len() == visible)?;
+        let rebound =
+            self.rebind_defaults(key, &adapted, &defaulted, Some(recv), |full| Expr::Method {
+                recv: Box::new(Expr::Var("$recv".to_string())),
+                name: name.to_string(),
+                args: full,
+                line,
+            });
+        Some(match rebound {
+            Some(e) => self.expr(&e),
+            None => self.method(recv, name, &adapted, line),
+        })
+    }
+
     fn companion_member(&self, recv: &Expr, name: &str) -> Option<String> {
         let Expr::Var(c) = recv else { return None };
         let obj = self.companions.get(c)?;
@@ -4801,7 +4948,11 @@ impl Compiler {
         let Some(elem) = ty.and_then(crate::parser::ordering_elem) else {
             return;
         };
-        if !self.implicits.iter().any(|(n, _)| n == name) {
+        // An object member's entry is qualified (`Obj.ord`); its binding is
+        // still compiled under the bare member name.
+        let is_implicit =
+            |n: &String| n == name || n.rsplit_once('.').is_some_and(|(_, member)| member == name);
+        if !self.implicits.iter().any(|(n, _)| is_implicit(n)) {
             return;
         }
         self.b.emit(Op::Dup, line);
@@ -5172,7 +5323,7 @@ impl Compiler {
             }
         }
         match hits.as_slice() {
-            [one] => Ok(Expr::Var(one.0.clone())),
+            [one] => Ok(implicit_ref(&one.0, line)),
             [] => Err(format!(
                 "scalars: no given instance of type {ty} was found (line {line})"
             )),
@@ -5600,11 +5751,18 @@ impl Compiler {
         Some(out)
     }
 
-    fn adapt_args(&self, name: &str, args: &[Expr], line: u32) -> Result<Vec<Expr>, String> {
+    /// The call's arguments in parameter order, and which visible positions
+    /// were filled from the parameter's DEFAULT rather than written.
+    fn adapt_args(
+        &self,
+        name: &str,
+        args: &[Expr],
+        line: u32,
+    ) -> Result<(Vec<Expr>, Vec<usize>), String> {
         let filled = self.implicit_args(name, args);
         let args: &[Expr] = filled.as_deref().unwrap_or(args);
         let Some((params, sig, captured)) = self.func_sig.get(name) else {
-            return Ok(args.to_vec());
+            return Ok((args.to_vec(), Vec::new()));
         };
         // An argument reaching a parameter of a declared type is one of the two
         // points Scala inserts an implicit conversion. Applied HERE, before the
@@ -5639,8 +5797,9 @@ impl Compiler {
             .all(|p| p.default.is_none() && !p.vararg && !p.by_name);
         let named_any = args.iter().any(|a| matches!(a, Expr::NamedArg { .. }));
         if plain && !named_any {
-            return Ok(args.to_vec());
+            return Ok((args.to_vec(), Vec::new()));
         }
+        let mut defaulted = Vec::new();
         // Split off the capture arguments the resolver appended.
         let ncap = (*captured).min(args.len());
         let (written, caps) = args.split_at(args.len() - ncap);
@@ -5696,7 +5855,11 @@ impl Compiler {
                     },
                 }
             } else {
-                match slots[i].take().or_else(|| p.default.clone()) {
+                let written = slots[i].take();
+                if written.is_none() && p.default.is_some() {
+                    defaulted.push(i);
+                }
+                match written.or_else(|| p.default.clone()) {
                     Some(e) => e,
                     None => {
                         return Err(format!(
@@ -5717,7 +5880,131 @@ impl Compiler {
             });
         }
         out.extend_from_slice(caps);
-        Ok(out)
+        Ok((out, defaulted))
+    }
+
+    /// A call whose spliced DEFAULTS read the callee's own earlier parameters
+    /// (`def f(a: Int, b: Int = a * 2)`), rebuilt so they can.
+    ///
+    /// A default is evaluated by Scala inside the callee's parameter scope:
+    /// `b`'s default sees `a`. Splicing it at the call site would read
+    /// whatever `a` means THERE — an unrelated caller binding, or nothing. So
+    /// the written arguments are evaluated first, left to right, as the
+    /// arguments of a function literal whose parameters carry the callee's
+    /// parameter names; inside it each defaulted parameter is bound in order
+    /// (a later default sees an earlier defaulted one too), and the call is
+    /// made on those names. `make_call` builds the call from the final
+    /// argument list; `prefix` is evaluated ahead of the written arguments and
+    /// bound to `$recv` (a method call's receiver), so it still runs first.
+    ///
+    /// A method's default that reads a member of its owner binds that member
+    /// from `$recv` first, as the callee's own `this.member`.
+    ///
+    /// `None` when no default mentions a parameter or member — the plain
+    /// splice is then already correct — and for a callee with a by-name or repeated parameter,
+    /// whose arguments are not plain values to bind.
+    /// Whether `owner` (a class, or an object under its internal name) declares
+    /// a field or member `def` called `name`.
+    fn owner_has_member(&self, owner: &str, name: &str) -> bool {
+        if let Some(meta) = self.classes.get(owner) {
+            return meta.field_names.iter().any(|f| f == name) || meta.responds.contains(name);
+        }
+        self.objects
+            .get(owner)
+            .is_some_and(|m| m.vals.contains(name) || m.methods.contains(name))
+    }
+
+    fn rebind_defaults(
+        &self,
+        key: &str,
+        adapted: &[Expr],
+        defaulted: &[usize],
+        prefix: Option<&Expr>,
+        make_call: impl Fn(Vec<Expr>) -> Expr,
+    ) -> Option<Expr> {
+        let (params, sig, captured) = self.func_sig.get(key)?;
+        let visible = params.len() - captured;
+        if sig.iter().any(|p| p.by_name || p.vararg) {
+            return None;
+        }
+        let free: Vec<String> = defaulted
+            .iter()
+            .filter_map(|&i| sig[i].default.as_ref())
+            .flat_map(|d| free_vars(&[], d))
+            .collect();
+        // A METHOD's default may also read a member of its owner (`def h(x: Int
+        // = base)`), which is `this.base` there and nothing at the call site.
+        let members: Vec<String> = match (prefix, key.rsplit_once('$')) {
+            (Some(_), Some((owner, _))) => free
+                .iter()
+                .filter(|v| !params[..visible].contains(v) && self.owner_has_member(owner, v))
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        };
+        if members.is_empty() && !free.iter().any(|v| params[..visible].contains(v)) {
+            return None;
+        }
+        let mut lam_params = Vec::new();
+        let mut lam_args = Vec::new();
+        if let Some(r) = prefix {
+            lam_params.push("$recv".to_string());
+            lam_args.push(r.clone());
+        }
+        let mut body: Vec<Stmt> = members
+            .iter()
+            .map(|m| Stmt {
+                line: 0,
+                kind: StmtKind::Local {
+                    is_val: true,
+                    is_lazy: false,
+                    ty: None,
+                    name: m.clone(),
+                    init: Some(Expr::Method {
+                        recv: Box::new(Expr::Var("$recv".to_string())),
+                        name: m.clone(),
+                        args: Vec::new(),
+                        line: 0,
+                    }),
+                },
+            })
+            .collect();
+        for (i, p) in params[..visible].iter().enumerate() {
+            if defaulted.contains(&i) {
+                body.push(Stmt {
+                    line: 0,
+                    kind: StmtKind::Local {
+                        is_val: true,
+                        is_lazy: false,
+                        ty: sig[i].ty.clone(),
+                        name: p.clone(),
+                        init: Some(adapted[i].clone()),
+                    },
+                });
+            } else {
+                lam_params.push(p.clone());
+                lam_args.push(adapted[i].clone());
+            }
+        }
+        let mut call_args: Vec<Expr> = params[..visible]
+            .iter()
+            .map(|p| Expr::Var(p.clone()))
+            .collect();
+        call_args.extend_from_slice(&adapted[visible..]);
+        body.push(Stmt {
+            line: 0,
+            kind: StmtKind::Expr(make_call(call_args)),
+        });
+        Some(Expr::Method {
+            recv: Box::new(Expr::Lambda {
+                params: lam_params,
+                body: Box::new(Expr::Block(body)),
+                partial: false,
+            }),
+            name: "apply".to_string(),
+            args: lam_args,
+            line: 0,
+        })
     }
 
     /// Lower `new <BuiltinThrowable>([message[, cause]])` to the [`EXC_NEW`]
@@ -6361,6 +6648,12 @@ impl Compiler {
         if let Some(obj) = self.companion_member(recv, name) {
             return self.method(&Expr::Var(obj), name, args, line);
         }
+        let named = args.iter().any(|a| matches!(a, Expr::NamedArg { .. }));
+        if let Some(key) = self.member_call_key(recv, name, named) {
+            if let Some(r) = self.adapt_member_call(&key, recv, name, args, line) {
+                return r;
+            }
+        }
         // `Option.empty` / `Option.when(c)(v)` / `Option.unless(c)(v)`, unless
         // the program binds `Option` itself.
         if !self.classes.contains_key("Option") && !self.objects.contains_key("Option") {
@@ -6550,6 +6843,98 @@ impl Compiler {
     /// complete call whose RESULT is applied, and must keep dispatching through
     /// `apply`. A name that is not a `def` at all (a `val` holding a function,
     /// a collection being indexed) never matches either.
+    /// [`Compiler::uncurry`] for a chain of clauses that leaves parameters to
+    /// their DEFAULTS: `def f(a: Int, b: Int = 0)(c: Int = a + b)` called
+    /// `f(1)(5)` or `f(1, 2)()`. The arities no longer add up, so each clause
+    /// is placed at its own declared start — a later clause's arguments become
+    /// NAMED arguments for that clause's parameters, which is exactly where
+    /// Scala puts them — and the defaults fill the rest.
+    ///
+    /// Only a chain that writes EVERY explicit clause merges, since that is a
+    /// complete application in Scala; one clause short is an eta-expansion
+    /// (`add(10)`), and one clause over applies the call's result.
+    fn uncurry_with_defaults(&self, recv: &Expr, args: &[Expr], line: u32) -> Option<Expr> {
+        // The chain's head — a `def` call or a user member call — and the
+        // argument clauses written on it, in order.
+        fn clauses(e: &Expr) -> Option<(&Expr, Vec<Vec<Expr>>)> {
+            match e {
+                Expr::Call { args, .. } => Some((e, vec![args.clone()])),
+                Expr::Method {
+                    recv, name, args, ..
+                } if name == "apply" => {
+                    let (head, mut all) = clauses(recv)?;
+                    all.push(args.clone());
+                    Some((head, all))
+                }
+                Expr::Method { args, .. } => Some((e, vec![args.clone()])),
+                _ => None,
+            }
+        }
+        let (head, mut written) = clauses(recv)?;
+        written.push(args.to_vec());
+        let key = match head {
+            Expr::Call { name, .. } if self.func_arity.contains_key(name) => name.clone(),
+            Expr::Method {
+                recv: r, name: m, ..
+            } => self.member_call_key(r, m, false)?,
+            _ => return None,
+        };
+        let (params, sig, captured) = self.func_sig.get(&key)?;
+        if *captured != 0 || sig.iter().any(|p| p.vararg || p.by_name) {
+            return None;
+        }
+        let explicit: Vec<usize> = (0..params.len())
+            .filter(|&i| (i == 0 || sig[i].clause_start) && !sig[i].implicit_clause)
+            .collect();
+        if written.len() != explicit.len() {
+            return None;
+        }
+        let mut merged = Vec::new();
+        for (k, clause) in written.iter().enumerate() {
+            let start = explicit[k];
+            let end = (start + 1..params.len())
+                .find(|&i| sig[i].clause_start)
+                .unwrap_or(params.len());
+            // The first clause may name its own arguments; `adapt_args` places
+            // them. A later clause's are renamed below, so it must be positional.
+            let named = clause.iter().any(|a| matches!(a, Expr::NamedArg { .. }));
+            if clause.len() > end - start
+                || (k > 0 && named)
+                || (!named
+                    && sig[start + clause.len()..end]
+                        .iter()
+                        .any(|p| p.default.is_none()))
+            {
+                return None;
+            }
+            for (j, a) in clause.iter().enumerate() {
+                merged.push(if k == 0 {
+                    a.clone()
+                } else {
+                    Expr::NamedArg {
+                        name: params[start + j].clone(),
+                        value: Box::new(a.clone()),
+                    }
+                });
+            }
+        }
+        Some(match head {
+            Expr::Method {
+                recv: r, name: m, ..
+            } => Expr::Method {
+                recv: r.clone(),
+                name: m.clone(),
+                args: merged,
+                line,
+            },
+            _ => Expr::Call {
+                name: key,
+                args: merged,
+                line,
+            },
+        })
+    }
+
     fn uncurry(&self, recv: &Expr, name: &str, args: &[Expr], line: u32) -> Option<Expr> {
         if name != "apply" {
             return None;
@@ -6569,10 +6954,12 @@ impl Compiler {
                 _ => None,
             }
         }
-        let (callee, first) = base_call(recv)?;
+        let Some((callee, first)) = base_call(recv) else {
+            return self.uncurry_with_defaults(recv, args, line);
+        };
         let arity = *self.func_arity.get(callee)?;
         if first.len() >= arity || first.len() + args.len() != arity {
-            return None;
+            return self.uncurry_with_defaults(recv, args, line);
         }
         let mut all = first;
         all.extend_from_slice(args);
@@ -6791,6 +7178,12 @@ impl Compiler {
         }
         if let Some(classes) = self.method_index.get(name).cloned() {
             return self.dispatch_instance_method(recv, name, args, &classes, line);
+        }
+        // A SAM trait's method that no class implements: every receiver is a
+        // converted function literal.
+        if self.sam_methods.contains(name) {
+            let tagged = self.dispatch_name(name);
+            return self.emit_smethod(recv, &tagged, args, line);
         }
         // `mutable.ListBuffer(…)` / `scala.collection.mutable.Set(…)` — a
         // package member, not a receiver method, so it lowers to the collection
@@ -7128,6 +7521,17 @@ impl Compiler {
     /// receiver once, read its class, and for each class defining `name` compare
     /// the tag and call `Class$name` with `this` + args. A receiver whose class
     /// matches none falls back to [`SMETHOD`] (non-object receivers, field reads).
+    /// The member name the universal dispatcher is handed for `name`: tagged
+    /// with [`crate::host::SAM_PREFIX`] when `name` is a SAM trait's abstract
+    /// method, so a function value reaching it is applied.
+    fn dispatch_name(&self, name: &str) -> String {
+        if self.sam_methods.contains(name) {
+            format!("{}{name}", crate::host::SAM_PREFIX)
+        } else {
+            name.to_string()
+        }
+    }
+
     fn dispatch_instance_method(
         &mut self,
         recv: &Expr,
@@ -7208,7 +7612,7 @@ impl Compiler {
         for a in args {
             self.expr(a)?;
         }
-        let nc = self.b.add_constant(Value::str(name.to_string()));
+        let nc = self.b.add_constant(Value::str(self.dispatch_name(name)));
         self.b.emit(Op::LoadConst(nc), line);
         self.b.emit(
             Op::CallBuiltin(crate::host::SMETHOD, args.len() as u8 + 2),
@@ -7478,9 +7882,12 @@ impl Compiler {
         self.current_object = Some(od.name.clone());
         for s in &od.body {
             match &s.kind {
-                StmtKind::Local { name, init, .. } => {
+                StmtKind::Local { name, init, ty, .. } => {
                     if let Some(e) = init {
                         self.expr(e)?;
+                        // `implicit val ord: Ordering[C]` in an object — `C`'s
+                        // companion, typically — is `C`'s default ordering.
+                        self.emit_ordering_registration(name, ty.as_deref(), s.line);
                         let g = self.b.add_name(&object_field_global(&od.name, name));
                         self.b.emit(Op::SetVar(g), 0);
                     }
@@ -8133,6 +8540,18 @@ impl Compiler {
         // An unqualified method call inside a class method (`m(x)` == `this.m(x)`).
         if let Some((cname, _)) = self.current_class.clone() {
             if self.class_defines_method(&cname, name) {
+                let key = self.classes.get(&cname).and_then(|meta| {
+                    std::iter::once(&cname)
+                        .chain(meta.supers.iter())
+                        .map(|o| method_sub_name(o, name))
+                        .find(|k| self.func_sig.contains_key(k))
+                });
+                if let Some(key) = key {
+                    let this = Expr::Var("this".to_string());
+                    if let Some(r) = self.adapt_member_call(&key, &this, name, args, line) {
+                        return r;
+                    }
+                }
                 let targets = self.method_index.get(name).cloned().unwrap_or_default();
                 return self.dispatch_instance_method(
                     &Expr::Var("this".to_string()),
@@ -8157,6 +8576,13 @@ impl Compiler {
                         line,
                     };
                     return self.method(&call, "apply", args, line);
+                }
+                let key = method_sub_name(&obj, name);
+                if self.func_sig.contains_key(&key) {
+                    let recv = Expr::Var(obj.clone());
+                    if let Some(r) = self.adapt_member_call(&key, &recv, name, args, line) {
+                        return r;
+                    }
                 }
                 for a in args {
                     self.expr(a)?;
@@ -8197,7 +8623,15 @@ impl Compiler {
             if let Some(eta) = self.eta_partial(name, args, line) {
                 return self.expr(&eta);
             }
-            let args = self.adapt_args(name, args, line)?;
+            let (args, defaulted) = self.adapt_args(name, args, line)?;
+            let rebound = self.rebind_defaults(name, &args, &defaulted, None, |full| Expr::Call {
+                name: name.to_string(),
+                args: full,
+                line,
+            });
+            if let Some(e) = rebound {
+                return self.expr(&e);
+            }
             for a in &args {
                 self.expr(a)?;
             }
@@ -13133,4 +13567,19 @@ fn type_witness(ty: &str) -> Option<Expr> {
         "Char" => Expr::Char('a'),
         _ => return None,
     })
+}
+
+/// The expression that reads an implicit-scope entry: a bare binding (`intM`),
+/// or an object member qualified by its object (`Monoid.intM`), which is a
+/// paren-less selection on the singleton.
+fn implicit_ref(name: &str, line: u32) -> Expr {
+    match name.split_once('.') {
+        Some((obj, member)) => Expr::Method {
+            recv: Box::new(Expr::Var(obj.to_string())),
+            name: member.to_string(),
+            args: Vec::new(),
+            line,
+        },
+        None => Expr::Var(name.to_string()),
+    }
 }

@@ -631,11 +631,29 @@ impl Parser {
         } else {
             Vec::new()
         };
+        let implicits_before = self.implicits.len();
         let depth = self.type_path.len();
         self.type_path.extend(enclosing);
         let r = self.object_decl_inner(is_case);
         self.type_path.truncate(depth);
         if let Ok(TopObject::Singleton(o)) = &r {
+            // An `implicit val` / `given x: T = …` MEMBER of a singleton is a
+            // field of that object, not a name in the caller's scope: reached
+            // from outside as `Obj.x`. That is how a companion's instance
+            // (`object Monoid { implicit val intM: Monoid[Int] = … }`) is
+            // supplied to a `using Monoid[Int]` clause anywhere — the
+            // companion is part of the type's implicit scope (SLS 7.2). A
+            // `given … with { … }` member is its own top-level object and
+            // stays unqualified.
+            for entry in &mut self.implicits[implicits_before..] {
+                let is_field = o
+                    .body
+                    .iter()
+                    .any(|s| matches!(&s.kind, StmtKind::Local { name, .. } if *name == entry.0));
+                if is_field {
+                    entry.0 = format!("{}.{}", o.name, entry.0);
+                }
+            }
             for ty in given_tys {
                 self.implicits.push((o.name.clone(), ty));
             }

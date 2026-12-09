@@ -722,6 +722,14 @@ fn b_main_arg(vm: &mut VM, _argc: u8) -> Value {
 /// rejects.
 pub const UNTUPLED_METHOD: &str = "$untupled";
 
+/// The prefix the compiler puts on a SAM trait's abstract method name at a
+/// dynamically dispatched call (`s.show(x)` where `trait Show { def show(a:
+/// Int): String }` has no other abstract member). Scala converts a function
+/// literal to such a type, so a FUNCTION value reaching the call is that
+/// literal and the call applies it; any other receiver is dispatched under the
+/// bare name. The `$` keeps it out of a program's reach.
+pub const SAM_PREFIX: &str = "$sam:";
+
 /// `MAIN_REST` builtin — see [`MAIN_REST`].
 fn b_main_rest(vm: &mut VM, _argc: u8) -> Value {
     let ty = vm.pop().as_str_cow().into_owned();
@@ -9371,6 +9379,13 @@ fn b_method(vm: &mut VM, argc: u8) -> Value {
     }
     args.reverse();
     let recv = vm.pop();
+    let name = match name.strip_prefix(SAM_PREFIX) {
+        Some(_) if heap_kind(&recv) == Some(3) => {
+            return invoke_closure(vm, &recv, &args).unwrap_or_else(|e| fault(vm, e));
+        }
+        Some(bare) => bare.to_string(),
+        None => name,
+    };
     method_call(vm, recv, name, args)
 }
 
@@ -13382,6 +13397,15 @@ fn tuple_method(recv: &Value, name: &str, args: &[Value]) -> Result<Value, Strin
 fn closure_method(vm: &mut VM, recv: &Value, name: &str, args: &[Value]) -> Result<Value, String> {
     match (name, args.len()) {
         ("apply" | "call", _) => invoke_closure(vm, recv, args),
+        // The JDK's functional interfaces, which a function literal converts to
+        // (`val r: Runnable = () => …`, `val c: Comparator[Int] = (a, b) => …`).
+        // No Scala function type declares these members, so a function value
+        // receiving one is such a conversion.
+        ("run" | "get", 0)
+        | ("test", 1)
+        | ("accept", 1..=2)
+        | ("compare", 2)
+        | ("applyAsInt" | "applyAsLong" | "applyAsDouble", 1..=2) => invoke_closure(vm, recv, args),
         // `PartialFunction`'s own surface. A plain lambda answers `true` from
         // `isDefinedAt` (it is total), which is what Scala's implicit
         // `Function1 => PartialFunction` lift does too.
