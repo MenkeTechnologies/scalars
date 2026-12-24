@@ -123,6 +123,11 @@ struct Parser {
     implicit_classes: Vec<String>,
     /// See [`Program::cond_givens`].
     cond_givens: Vec<CondGiven>,
+    /// See [`Program::ctor_implicits`].
+    ctor_implicits: HashMap<String, CtorImplicits>,
+    /// Whether the expression about to be parsed is the operand of an
+    /// assignment operator, which a second one after it does not belong to.
+    assigned_operand: bool,
     /// Implicit conversions — see [`Program::conversions`].
     conversions: Vec<Conversion>,
     /// The enclosing `object`/`class` names while a body is parsed.
@@ -158,6 +163,10 @@ struct Parser {
     /// The types declared since the innermost enclosing body opened, awaiting
     /// the body that owns them (see [`Program::member_types`]).
     declared: Vec<String>,
+    /// The symbolic names the program declares as methods.
+    user_operators: HashSet<String>,
+    /// See [`scan_instance_defs`].
+    instance_defs: HashSet<String>,
     /// See the same-named fields of [`Program`].
     member_types: HashMap<String, Vec<String>>,
     local_types: HashSet<String>,
@@ -171,6 +180,8 @@ impl Parser {
         let enums = scan_enums(&toks);
         let empty_first_clause = scan_empty_first_clause(&toks);
         let def_clauses = scan_def_clauses(&toks);
+        let user_operators = scan_user_operators(&toks);
+        let instance_defs = scan_instance_defs(&toks);
         Parser {
             toks,
             pos: 0,
@@ -185,6 +196,8 @@ impl Parser {
             extensions: Vec::new(),
             implicit_classes: Vec::new(),
             cond_givens: Vec::new(),
+            ctor_implicits: HashMap::new(),
+            assigned_operand: false,
             conversions: Vec::new(),
             type_path: Vec::new(),
             jvm_prefixes: HashMap::new(),
@@ -195,6 +208,8 @@ impl Parser {
             type_aliases: HashMap::new(),
             empty_first_clause,
             def_clauses,
+            instance_defs,
+            user_operators,
             declared: Vec::new(),
             member_types: HashMap::new(),
             local_types: HashSet::new(),
@@ -203,6 +218,74 @@ impl Parser {
             func_owners: HashMap::new(),
         }
     }
+}
+
+/// See [`Parser::user_operators`].
+fn scan_user_operators(toks: &[Token]) -> HashSet<String> {
+    toks.windows(2)
+        .filter(|w| w[0].kind == Tok::Def)
+        .filter_map(|w| def_operator(&w[1].kind))
+        .collect()
+}
+
+/// The generic `def`s of a token stream that take an implicit clause or a
+/// context bound, by name, and each `object` whose `apply` is one.
+///
+/// Only a call of these keeps its written type arguments (`decode[User](s)`,
+/// `Monoid[A]`), which select the instance; see [`TYPE_APPLY`].
+fn scan_instance_defs(toks: &[Token]) -> HashSet<String> {
+    let kind = |i: usize| toks.get(i).map(|t| &t.kind);
+    // The index after the bracket group opening at `i`.
+    let past_group = |mut i: usize| {
+        let mut depth = 0usize;
+        while i < toks.len() {
+            match kind(i) {
+                Some(Tok::LBracket | Tok::LParen) => depth += 1,
+                Some(Tok::RBracket | Tok::RParen) => depth -= 1,
+                _ => {}
+            }
+            i += 1;
+            if depth == 0 {
+                break;
+            }
+        }
+        i
+    };
+    let mut found = HashSet::new();
+    let mut opening = None;
+    let mut owners: Vec<Option<String>> = Vec::new();
+    for i in 0..toks.len() {
+        match kind(i) {
+            Some(Tok::Object) => {
+                if let Some(Tok::Ident(n)) = kind(i + 1) {
+                    opening = Some(n.clone());
+                }
+            }
+            Some(Tok::LBrace) => owners.push(opening.take()),
+            Some(Tok::RBrace) => {
+                owners.pop();
+            }
+            Some(Tok::Def) if matches!(kind(i + 2), Some(Tok::LBracket)) => {
+                let Some(Tok::Ident(name)) = kind(i + 1) else {
+                    continue;
+                };
+                let mut at = past_group(i + 2);
+                let mut takes_instance = (i + 2..at).any(|j| matches!(kind(j), Some(Tok::Colon)));
+                while matches!(kind(at), Some(Tok::LParen)) {
+                    takes_instance |= matches!(kind(at + 1), Some(Tok::Ident(w)) if w == "implicit" || w == "using");
+                    at = past_group(at);
+                }
+                if takes_instance {
+                    found.insert(name.clone());
+                    if let ("apply", Some(Some(owner))) = (name.as_str(), owners.last()) {
+                        found.insert(owner.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    found
 }
 
 /// The `enum`s of a token stream and their case names, in declaration order.
@@ -381,6 +464,8 @@ struct CtorParams {
     /// The first list's length when there are several (see
     /// [`ClassDecl::first_list`]).
     first_list: Option<usize>,
+    /// The position of the first implicit parameter.
+    implicits: Option<usize>,
 }
 
 /// The outcome of parsing a top-level `object`: the program entry point, or a
@@ -642,6 +727,7 @@ impl Parser {
             extensions: std::mem::take(&mut self.extensions),
             implicit_classes: std::mem::take(&mut self.implicit_classes),
             cond_givens: std::mem::take(&mut self.cond_givens),
+            ctor_implicits: std::mem::take(&mut self.ctor_implicits),
             conversions: std::mem::take(&mut self.conversions),
             jvm_prefixes: std::mem::take(&mut self.jvm_prefixes),
             member_types: std::mem::take(&mut self.member_types),
@@ -728,6 +814,8 @@ impl Parser {
             Vec::new()
         };
         let implicits_before = self.implicits.len();
+        let cond_before = self.cond_givens.len();
+        let conv_before = self.conversions.len();
         let depth = self.type_path.len();
         self.type_path.extend(enclosing);
         let first = self.declared.len();
@@ -750,6 +838,16 @@ impl Parser {
                     .any(|s| matches!(&s.kind, StmtKind::Local { name, .. } if *name == entry.0));
                 if is_field {
                     entry.0 = format!("{}.{}", o.name, entry.0);
+                }
+            }
+            for given in &mut self.cond_givens[cond_before..] {
+                if given.is_def && o.methods.iter().any(|m| m.name == given.name) {
+                    given.name = format!("{}.{}", o.name, given.name);
+                }
+            }
+            for conv in &mut self.conversions[conv_before..] {
+                if !conv.is_value && o.methods.iter().any(|m| m.name == conv.via) {
+                    conv.via = format!("{}.{}", o.name, conv.via);
                 }
             }
             for ty in given_tys {
@@ -969,6 +1067,7 @@ impl Parser {
                 f.name.clone(),
                 hoisted.clone(),
             ));
+            f.type_params.splice(0..0, tparams.iter().cloned());
             f.params.insert(0, recv_name.clone());
             f.sig.insert(
                 0,
@@ -987,10 +1086,7 @@ impl Parser {
     fn class_decl_inner(&mut self, is_case: bool, is_trait: bool) -> Result<ClassDecl, String> {
         self.advance(); // `class` / `trait`
         let name = self.ident()?;
-        // Optional `[T, …]` type-parameter clause.
-        if self.is(&Tok::LBracket) {
-            self.skip_bracket_group();
-        }
+        let (tparams, bounds) = self.type_param_clause()?;
         // The primary constructor's own access modifier — `class W private
         // (n: Int)` — restricts who may call `new`, which only the reference's
         // type checker enforces; a program it accepts runs the same without it.
@@ -1007,7 +1103,8 @@ impl Parser {
             param_by_name,
             param_defaults,
             first_list,
-        } = self.ctor_params()?;
+            ..
+        } = self.ctor_params(&name, tparams, bounds)?;
         // `extends Parent[(args)] [with T]*`.
         let (parents, super_args) = self.parents_clause()?;
         self.skip_derives_clause();
@@ -1305,7 +1402,12 @@ impl Parser {
 
     /// A primary constructor's `( … )` clause, when the cursor is on one; empty
     /// otherwise. Shared by `class` and by an `enum`'s parameterized `case`.
-    fn ctor_params(&mut self) -> Result<CtorParams, String> {
+    fn ctor_params(
+        &mut self,
+        class: &str,
+        tparams: Vec<String>,
+        bounds: Vec<(String, String)>,
+    ) -> Result<CtorParams, String> {
         let mut out = CtorParams::default();
         // Every parameter list joins the one field list; the length of the
         // first is kept when there are more (see [`ClassDecl::first_list`]).
@@ -1314,8 +1416,30 @@ impl Parser {
             if lists == 1 {
                 out.first_list = Some(out.params.len());
             }
+            if matches!(self.peek_at(1), Tok::Ident(w) if w == "implicit" || w == "using") {
+                out.implicits = Some(out.params.len());
+            }
             self.ctor_param_list(&mut out)?;
             lists += 1;
+        }
+        // A context bound is one more implicit parameter, after every other.
+        for (i, (tparam, bound)) in bounds.into_iter().enumerate() {
+            if lists > 0 {
+                out.first_list.get_or_insert(out.params.len());
+            }
+            out.implicits.get_or_insert(out.params.len());
+            out.params.push(format!("evidence${}", i + 1));
+            out.param_tys.push(Some(format!("{bound}[{tparam}]")));
+            out.param_by_name.push(false);
+            out.param_defaults.push(None);
+        }
+        if let Some(first) = out.implicits {
+            let clause = CtorImplicits {
+                first,
+                tparams,
+                param_tys: out.param_tys.clone(),
+            };
+            self.ctor_implicits.insert(class.to_string(), clause);
         }
         Ok(out)
     }
@@ -1326,8 +1450,21 @@ impl Parser {
         self.skip_seps();
         while !self.is(&Tok::RParen) && !self.is(&Tok::Eof) {
             // Optional `val`/`var`/modifier before the parameter name.
-            while self.is(&Tok::Val) || self.is(&Tok::Var) {
+            loop {
+                let modifier = matches!(self.peek(), Tok::Ident(w)
+                    if matches!(w.as_str(), "private" | "protected" | "override" | "final" | "implicit" | "using"))
+                    && matches!(
+                        self.peek_at(1),
+                        Tok::Ident(_) | Tok::Val | Tok::Var | Tok::LBracket
+                    );
+                if !modifier && !self.is(&Tok::Val) && !self.is(&Tok::Var) {
+                    break;
+                }
                 self.advance();
+                // `private[scope]`.
+                if modifier && self.is(&Tok::LBracket) {
+                    self.skip_bracket_group();
+                }
             }
             let pname = self.ident()?;
             let mut pty = None;
@@ -1390,7 +1527,7 @@ impl Parser {
         // `enum Color(val rgb: Int)` — the enum is then an abstract class whose
         // constructor every case calls (`case Red extends Color(0xff0000)`).
         let ctor = if self.is(&Tok::LParen) {
-            Some(self.ctor_params()?)
+            Some(self.ctor_params(&name, Vec::new(), Vec::new())?)
         } else {
             None
         };
@@ -1430,7 +1567,7 @@ impl Parser {
                         param_by_name,
                         param_defaults,
                         ..
-                    } = self.ctor_params()?;
+                    } = self.ctor_params(&case, Vec::new(), Vec::new())?;
                     let (mut case_parents, super_args) = self.parents_clause()?;
                     if !case_parents.contains(&name) {
                         case_parents.insert(0, name.clone());
@@ -1493,13 +1630,7 @@ impl Parser {
             param_by_name,
             param_defaults,
             ..
-        } = ctor.unwrap_or(CtorParams {
-            params: Vec::new(),
-            param_tys: Vec::new(),
-            param_by_name: Vec::new(),
-            param_defaults: Vec::new(),
-            first_list: None,
-        });
+        } = ctor.unwrap_or_default();
         self.declare_class(
             ClassDecl {
                 name: name.clone(),
@@ -1864,10 +1995,10 @@ impl Parser {
         // A symbolic name — `def +(o: Pt)`, `def ++(o: V)`, `def <(o: Pt)` — is
         // an ordinary method; the infix use `a + b` reaches it through the
         // compiler's user-operator dispatch.
-        let name = match dotted_operator(self.peek()) {
+        let name = match def_operator(self.peek()) {
             Some(op) => {
                 self.advance();
-                op.to_string()
+                op
             }
             None => match self.peek().clone() {
                 Tok::Op(op) => {
@@ -2849,6 +2980,20 @@ impl Parser {
     /// to its return type.
     fn implicit_def(&mut self) -> Result<Func, String> {
         let f = self.parse_def()?;
+        // One with nothing to pass explicitly PROVIDES an instance instead:
+        // `implicit def optM[A](implicit m: Monoid[A]): Monoid[Option[A]]`.
+        if f.sig.iter().all(|p| p.implicit_clause) {
+            if let Some(result) = f.ret_ty.clone() {
+                self.cond_givens.push(CondGiven {
+                    name: f.name.clone(),
+                    is_def: true,
+                    tparams: f.type_params.clone(),
+                    result,
+                    needs: f.sig.iter().filter_map(|p| p.ty.clone()).collect(),
+                });
+            }
+            return Ok(f);
+        }
         if let (Some(from), Some(to)) = (f.sig.first().and_then(|p| p.ty.clone()), f.ret_ty.clone())
         {
             self.conversions.push(Conversion {
@@ -2995,6 +3140,7 @@ impl Parser {
         )?;
         self.cond_givens.push(CondGiven {
             name,
+            is_def: false,
             tparams,
             result: ty,
             needs: param_tys.into_iter().flatten().collect(),
@@ -3453,6 +3599,19 @@ impl Parser {
 
     /// Assignment (`x = e`, `x += e`) or a bare expression statement.
     fn simple_statement(&mut self) -> Result<StmtKind, String> {
+        let start = self.pos;
+        if let Some(kind) = self.name_assignment()? {
+            if !self.at_chained_assignment() {
+                return Ok(kind);
+            }
+            self.pos = start;
+        }
+        let e = self.expression()?;
+        self.finish_statement(e)
+    }
+
+    /// `name op= value` or `name = value`, when the cursor is on one.
+    fn name_assignment(&mut self) -> Result<Option<StmtKind>, String> {
         if let Tok::Ident(name) = self.peek().clone() {
             let next = self.toks[self.pos + 1].kind.clone();
             // `xs ++= ys` / `xs --= ys` have no arithmetic reading at all: they
@@ -3461,26 +3620,26 @@ impl Parser {
                 let line = self.line();
                 self.advance(); // name
                 self.advance(); // op
-                let value = self.expression()?;
-                if let Some(sym) = expanding_op_assign(&op) {
-                    return op_assign_stmt(Expr::Var(name), sym, value, line);
+                let value = self.assigned_value()?;
+                let expands = expanding_op_assign(&op);
+                if let Some(sym) = expands.filter(|_| !self.user_operators.contains(&op)) {
+                    return op_assign_stmt(Expr::Var(name), sym, value, line).map(Some);
                 }
-                return Ok(StmtKind::Expr(Expr::Method {
+                return Ok(Some(StmtKind::Expr(Expr::Method {
                     recv: Box::new(Expr::Var(name)),
                     name: op,
                     args: vec![value],
                     line,
-                }));
+                })));
             }
             if let Some(op) = assign_op(&next) {
                 self.advance(); // name
                 self.advance(); // op
-                let value = self.expression()?;
-                return Ok(StmtKind::Assign { name, op, value });
+                let value = self.assigned_value()?;
+                return Ok(Some(StmtKind::Assign { name, op, value }));
             }
         }
-        let e = self.expression()?;
-        self.finish_statement(e)
+        Ok(None)
     }
 
     /// The tail of [`Parser::simple_statement`]: an already-parsed expression
@@ -3903,6 +4062,7 @@ impl Parser {
     // ── expressions (precedence climbing) ─────────────────────────────────
 
     fn expression(&mut self) -> Result<Expr, String> {
+        let assigned_operand = std::mem::take(&mut self.assigned_operand);
         // `inline if c then a else b` / `inline x match { … }` — a conditional
         // or match the reference reduces at compile time. Here the modifier is
         // dropped and the branch is chosen at run time — the same branch
@@ -3959,35 +4119,74 @@ impl Parser {
         // `++=`/`--=` have no arithmetic reading at all, so they need no
         // dedicated node — they are the growable method, and a method call is
         // already an expression with the receiver as its value.
-        if let Tok::OpAssign(name) = self.peek().clone() {
+        if assigned_operand {
+            return Ok(e);
+        }
+        loop {
+            match self.assignment_from(e)? {
+                Ok(assigned) => e = assigned,
+                Err(plain) => return Ok(plain),
+            }
+        }
+    }
+
+    /// The operand of an assignment operator, up to a further one.
+    fn assigned_value(&mut self) -> Result<Expr, String> {
+        self.assigned_operand = true;
+        let value = self.expression();
+        self.assigned_operand = false;
+        value
+    }
+
+    /// Whether a further assignment operator chains onto the assignment just
+    /// read.
+    fn at_chained_assignment(&self) -> bool {
+        match self.peek() {
+            Tok::OpAssign(_) => true,
+            Tok::Op(op) => is_assignment_name(op),
+            t => assign_op(t).is_some_and(|op| op != AssignOp::Assign),
+        }
+    }
+
+    /// `target op= value` as an expression, the cursor on the operator: `Ok` with
+    /// the assignment, or `Err` with `target` when no such operator follows.
+    /// Assignment operators chain to the left (`b += 1 += 2` is `(b += 1) += 2`).
+    fn assignment_from(&mut self, e: Expr) -> Result<Result<Expr, Expr>, String> {
+        let assigns = match self.peek() {
+            Tok::OpAssign(op) => Some(op.clone()),
+            Tok::Op(op) if is_assignment_name(op) => Some(op.clone()),
+            _ => None,
+        };
+        if let Some(name) = assigns {
             let line = self.line();
             self.advance();
-            let value = self.expression()?;
-            if let Some(sym) = expanding_op_assign(&name) {
+            let value = self.assigned_value()?;
+            let expands = expanding_op_assign(&name);
+            if let Some(sym) = expands.filter(|_| !self.user_operators.contains(&name)) {
                 let kind = op_assign_stmt(e, sym, value, line)?;
-                return Ok(Expr::Block(vec![Stmt { line, kind }]));
+                return Ok(Ok(Expr::Block(vec![Stmt { line, kind }])));
             }
-            return Ok(Expr::Method {
+            return Ok(Ok(Expr::Method {
                 recv: Box::new(e),
                 name,
                 args: vec![value],
                 line,
-            });
+            }));
         }
         if let Some(op) = assign_op(self.peek()) {
             if op != AssignOp::Assign {
                 let line = self.line();
                 self.advance();
-                let value = self.expression()?;
-                return Ok(Expr::CompoundAssign {
+                let value = self.assigned_value()?;
+                return Ok(Ok(Expr::CompoundAssign {
                     target: Box::new(e),
                     op,
                     value: Box::new(value),
                     line,
-                });
+                }));
             }
         }
-        Ok(e)
+        Ok(Err(e))
     }
 
     /// Whether the identifier at the cursor is an infix method name rather than
@@ -4200,7 +4399,14 @@ impl Parser {
             // method call. Scala takes its precedence from the first character
             // and makes it right-associative when the name ends in `:`, in which
             // case the *right* operand is the receiver (`0 +: xs` is `xs.+:(0)`).
-            if let Tok::Op(sym) = self.peek().clone() {
+            let sym = match self.peek() {
+                Tok::Op(sym) if !is_assignment_name(sym) => Some(sym.clone()),
+                t @ (Tok::Tilde | Tok::Not | Tok::At) => {
+                    def_operator(t).filter(|op| self.user_operators.contains(op))
+                }
+                _ => None,
+            };
+            if let Some(sym) = sym {
                 let (bp, right_assoc) = symbolic_op(&sym);
                 if bp < min_bp {
                     break;
@@ -4378,7 +4584,7 @@ impl Parser {
             // operator tokens, so they are spelled out here.
             let name = match self.peek() {
                 Tok::Ident(_) => self.ident()?,
-                _ => match dotted_operator(self.peek()) {
+                _ => match def_operator(self.peek()) {
                     Some(op) => {
                         self.advance();
                         op.to_string()
@@ -4501,9 +4707,14 @@ impl Parser {
                 continue;
             }
             // Optional `[T]` type arguments on a method (`xs.map[Int](f)`).
-            if self.is(&Tok::LBracket) {
+            let targs = if !self.is(&Tok::LBracket) {
+                Vec::new()
+            } else if self.instance_defs.contains(&name) {
+                self.type_args()?
+            } else {
                 self.skip_bracket_group();
-            }
+                Vec::new()
+            };
             // A method may be curried (`foldLeft(z)(op)`); flatten every trailing
             // argument list into the one call. A brace group takes the place of a
             // parenthesized single argument (`xs.map { x => … }`), including the
@@ -4640,8 +4851,25 @@ impl Parser {
                 args,
                 line,
             });
+            if !targs.is_empty() {
+                e = self.type_applied(e, targs, line);
+            }
         }
         Ok(e)
+    }
+
+    /// `call` with its written type arguments kept (see [`TYPE_APPLY`]). A
+    /// further argument clause still to come leaves the call as it is: the
+    /// clauses are joined on the bare call.
+    fn type_applied(&self, call: Expr, targs: Vec<String>, line: u32) -> Expr {
+        if self.is(&Tok::LParen) || self.is(&Tok::LBrace) {
+            return call;
+        }
+        Expr::Call {
+            name: TYPE_APPLY.to_string(),
+            args: vec![call, Expr::Str(targs.join(", "))],
+            line,
+        }
     }
 
     /// The expression a bare identifier immediately applied to an argument list
@@ -5264,12 +5492,18 @@ impl Parser {
                 } else {
                     Vec::new()
                 };
+                let selects = !targs.is_empty() && self.instance_defs.contains(&name);
                 if self.is(&Tok::LParen) {
                     let mut e = self.bare_application(name, line)?;
                     if let Expr::Collection { targs: t, .. } = &mut e {
                         *t = targs;
+                    } else if selects {
+                        return Ok(self.type_applied(e, targs, line));
                     }
                     return Ok(e);
+                }
+                if selects && !self.is(&Tok::LBrace) {
+                    return Ok(self.type_applied(Expr::Var(name), targs, line));
                 }
                 // `Numeric[T]` / `Integral[T]` / `Fractional[T]` — the companion's
                 // `apply`, which is `implicitly`.
@@ -6269,11 +6503,42 @@ impl Parser {
 /// merely MENTIONS a parameter (`List[A]`, `(A, A)`) keeps its shape, which
 /// is all a runtime type test can check after erasure anyway.
 fn extension_receiver_key(recv_ty: &str, tparams: &[String]) -> String {
-    if tparams.iter().any(|t| t == recv_ty.trim()) {
+    // `fa: F[A]` over a type constructor `F` is likewise any type at all.
+    let head = recv_ty.split('[').next().unwrap_or(recv_ty).trim();
+    if tparams.iter().any(|t| t == head) {
         "Any".to_string()
     } else {
         recv_ty.to_string()
     }
+}
+
+/// The symbolic name a `def` may declare at `t`: any operator, those with a
+/// token of their own included.
+fn def_operator(t: &Tok) -> Option<String> {
+    let own = match t {
+        Tok::Op(op) | Tok::OpAssign(op) => op,
+        Tok::AndAnd => "&&",
+        Tok::OrOr => "||",
+        Tok::ColonColon => "::",
+        Tok::HashColonColon => "#::",
+        Tok::RArrow => "->",
+        Tok::Tilde => "~",
+        Tok::Not => "!",
+        Tok::At => "@",
+        Tok::PlusAssign => "+=",
+        Tok::MinusAssign => "-=",
+        Tok::StarAssign => "*=",
+        Tok::SlashAssign => "/=",
+        Tok::PercentAssign => "%=",
+        _ => return dotted_operator(t).map(str::to_string),
+    };
+    Some(own.to_string())
+}
+
+/// Whether a symbolic name is an assignment operator (SLS 6.12.4): it ends in
+/// `=`, does not start with one, and is not a comparison.
+fn is_assignment_name(op: &str) -> bool {
+    op.ends_with('=') && !op.starts_with('=') && !matches!(op, "<=" | ">=" | "!=")
 }
 
 /// The method name of an operator token written in the dotted form (`n.+(1)`,
@@ -6294,6 +6559,8 @@ fn dotted_operator(t: &Tok) -> Option<&'static str> {
         Tok::Ge => ">=",
         Tok::EqEq => "==",
         Tok::NotEq => "!=",
+        Tok::Tilde => "~",
+        Tok::Not => "!",
         _ => return None,
     })
 }
@@ -6802,6 +7069,9 @@ fn conversion_args(ty: &str) -> Option<(String, String)> {
 /// The synthetic call `summon[T]` parses to: one argument, the type's name,
 /// resolved against the implicit scope by [`crate::compiler`].
 pub const SUMMON: &str = "summon$";
+/// A call written with type arguments that its implicit clause is resolved
+/// against (`decode[User](s)`): the call, then the types' names.
+pub const TYPE_APPLY: &str = "typed_call$";
 /// The standard library's `Numeric`/`Integral`/`Fractional` instance for a
 /// numeric type: two arguments, the type-class name and the type's.
 pub const NUMERIC_INSTANCE: &str = "numeric$";
@@ -7400,6 +7670,9 @@ fn ordered_literal(e: &Expr) -> bool {
         Expr::Method { recv, name, .. } => match recv.as_ref() {
             Expr::Var(owner) if name == "empty" => named(owner),
             Expr::Var(pkg) if matches!(pkg.as_str(), "mutable" | "immutable" | "collection") => {
+                named(name)
+            }
+            Expr::Method { name: pkg, .. } if matches!(pkg.as_str(), "mutable" | "immutable") => {
                 named(name)
             }
             Expr::Method { name: owner, .. } if name == "empty" => named(owner),

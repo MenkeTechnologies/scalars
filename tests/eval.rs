@@ -6972,3 +6972,350 @@ fn an_instance_of_a_structural_type() {
     assert!(ok, "{out}");
     assert_eq!(out, "k\n4\nList(2)\n");
 }
+
+#[test]
+fn member_varargs_pack_and_spread() {
+    // A repeated parameter of a class or object member collects its arguments, and `xs*` passes one through.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"object M { def f(xs: Int*) = println(xs); def apply(xs: Int*) = println(xs); def g(a: Int, xs: Int*) = println((a, xs)) }
+class K { def f(xs: Int*) = println(xs); def h = { f(1, 2); f(); f(1); f(List(3)*) }; def g(a: Int, xs: Int*) = println((a, xs)); def apply(xs: Int*) = println(xs); def append(xs: Int*) = xs.sum }
+trait V { def v(xs: String*): String }
+class V1 extends V { def v(xs: String*) = xs.mkString("-") }
+class V2 extends V { def v(xs: String*) = xs.reverse.mkString("+") }
+object T extends App { val k = new K; M.f(1, 2); M.f(1); M.f(); M(1, 2); M(3); M.g(1); M.g(1, 2, 3); k.f(1, 2); k.h; k.g(1); k.g(1, 2, 3); k(4, 5); k(6); k.f(List(7, 8)*); M(List(7, 8)*); M.f(List(1)*); k.g(1, List(1)*); List(k).foreach(_.f(1, 2)); List(k).foreach(_.f(List(1, 2)*)); List(k).foreach(q => q.g(1)); val vs = List[V](new V1, new V2); println(vs.map(_.v("a", "b"))); println(vs.map(_.v())); val b = scala.collection.mutable.ListBuffer(1); b.append(2); b.appendAll(List(3, 4)); println(b); println(k.append(1, 2)) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "ArraySeq(1, 2)\nArraySeq(1)\nArraySeq()\nArraySeq(1, 2)\nArraySeq(3)\n(1,ArraySeq())\n(1,ArraySeq(2, 3))\nArraySeq(1, 2)\nArraySeq(1, 2)\nArraySeq()\nArraySeq(1)\nList(3)\n(1,ArraySeq())\n(1,ArraySeq(2, 3))\nArraySeq(4, 5)\nArraySeq(6)\nList(7, 8)\nList(7, 8)\nList(1)\n(1,List(1))\nArraySeq(1, 2)\nList(1, 2)\n(1,ArraySeq())\nList(a-b, b+a)\nList(, )\nListBuffer(1, 2, 3, 4)\n3\n");
+}
+
+#[test]
+fn member_by_name_parameters() {
+    // A member's by-name parameter is evaluated at each read, and not at all when unread.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"class R { var n = 0; def twice(b: => Int) = b + b; def maybe(c: Boolean)(b: => Unit) = if (c) b }
+object O { def lazyOr(a: Boolean, b: => Boolean) = a || b }
+object T extends App { val r = new R; println(r.twice { r.n += 1; r.n }); r.maybe(false)(println("no")); r.maybe(true) { println("yes") }; println(O.lazyOr(true, { println("x"); true })); List(r).foreach(q => q.maybe(false)(println("never"))); def go(q: R) = q.twice({ print("*"); 2 }); println(go(r)) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "3\nyes\ntrue\n**4\n");
+}
+
+#[test]
+fn priority_queue_op_assign_in_a_lambda() {
+    // `pq += x` inside a function literal, and an ordering given to the factory's `using` clause.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"object T { def main(a: Array[String]): Unit = { val pq = scala.collection.mutable.PriorityQueue[Int](); List(3, 1, 2).foreach(pq += _); val f = (x: Int) => { pq += x; () }; f(9); println(pq.dequeueAll); case class J(p: Int, n: String); val q = scala.collection.mutable.PriorityQueue.empty[J](using Ordering.by(_.p)); List(J(2, "b"), J(5, "e"), J(1, "a")).foreach(q += _); println(q.dequeue()); println(q.head); val r = scala.collection.mutable.PriorityQueue[(Int, String)]()(using Ordering.by[(Int, String), Int](-_._1)); r += ((3, "c")); r += ((1, "a")); r.enqueue((2, "b")); println(r.dequeue()); println(r.size) } }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "ArraySeq(9, 3, 2, 1)\nJ(5,e)\nJ(2,b)\n(1,a)\n2\n");
+}
+
+#[test]
+fn member_implicit_clause_on_an_untyped_receiver() {
+    // A lambda parameter's member call still gets its implicit clause; the clause is a given in the body.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(r#"trait Ord2[A] { def cmp(a: A, b: A): Int }
+object Ord2 { implicit val i: Ord2[Int] = new Ord2[Int] { def cmp(a: Int, b: Int) = a - b } }
+class Heap[A](var xs: List[A]) { def top(implicit o: Ord2[A]): A = xs.reduce((a, b) => if (o.cmp(a, b) > 0) a else b); def ins(x: A)(implicit o: Ord2[A]): Heap[A] = new Heap(x :: xs) }
+object T extends App { val hs = List(new Heap(List(1, 5, 2))); println(hs.map(_.top)); println(hs.map(h => h.ins(9).top)); println(hs.foldLeft(0)((a, h) => a + h.top)); val t = List(5, 2, 8).foldLeft(new Heap[Int](Nil))((h, x) => h.ins(x)); println(t.xs) }"#);
+    assert!(ok, "{out}");
+    assert_eq!(out, "List(5)\nList(9)\n5\nList(8, 2, 5)\n");
+}
+
+#[test]
+fn matrix_with_companion_varargs_apply() {
+    // A companion `apply(xs: Seq[Double]*)`, and `apply`/`update` with two indices.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"class Matrix(val rows: Array[Array[Double]]) { def *(o: Matrix): Matrix = new Matrix(rows.map(r => o.rows.transpose.map(c => r.zip(c).map { case (a, b) => a * b }.sum)))
+  def apply(i: Int, j: Int) = rows(i)(j); def update(i: Int, j: Int, v: Double) = rows(i)(j) = v
+  override def toString = rows.map(_.mkString("[", ", ", "]")).mkString("\n") }
+object Matrix { def identity(n: Int) = new Matrix(Array.tabulate(n, n)((i, j) => if (i == j) 1.0 else 0.0)); def apply(xs: Seq[Double]*) = new Matrix(xs.map(_.toArray).toArray) }
+object T extends App { val m = Matrix(Seq(1.0, 2.0), Seq(3.0, 4.0)); println(m * Matrix.identity(2)); println(m * m); m(0, 1) = 9; println(m(0, 1)) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(
+        out,
+        "[1.0, 2.0]\n[3.0, 4.0]\n[7.0, 10.0]\n[15.0, 22.0]\n9.0\n"
+    );
+}
+
+#[test]
+fn conditional_implicit_def_instances() {
+    // An `implicit def` with an implicit clause builds instances; `Monoid[A]` summons through the companion.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"trait Monoid[A] { def empty: A; def combine(a: A, b: A): A }
+object Monoid {
+  def apply[A](implicit m: Monoid[A]): Monoid[A] = m
+  implicit val intM: Monoid[Int] = new Monoid[Int] { def empty = 0; def combine(a: Int, b: Int) = a + b }
+  implicit val strM: Monoid[String] = new Monoid[String] { def empty = ""; def combine(a: String, b: String) = a + b }
+  implicit def optM[A](implicit m: Monoid[A]): Monoid[Option[A]] = new Monoid[Option[A]] {
+    def empty = None
+    def combine(a: Option[A], b: Option[A]) = (a, b) match { case (Some(x), Some(y)) => Some(m.combine(x, y)); case (None, y) => y; case (x, None) => x } }
+}
+object T extends App {
+  def fold[A: Monoid](xs: List[A]): A = xs.foldLeft(Monoid[A].empty)(Monoid[A].combine)
+  println(fold(List(1, 2, 3))); println(fold(List("a", "b")))
+  println(fold(List(Option(1), None, Option(4))))
+}"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "6\nab\nSome(5)\n");
+}
+
+#[test]
+fn fluent_generic_members_fill_their_implicits() {
+    // Implicit clauses and defaults through receivers whose class is known only at run time.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"sealed abstract class Tree[+A] { def insert[B >: A](x: B)(implicit o: Ordering[B]): Tree[B] = this match { case Leaf => Node(Leaf, x, Leaf); case Node(l, v, r) => if (o.lt(x, v)) Node(l.insert(x), v, r) else if (o.gt(x, v)) Node(l, v, r.insert(x)) else this }
+  def toList: List[A] = this match { case Leaf => Nil; case Node(l, v, r) => l.toList ::: v :: r.toList }
+  def depth: Int = this match { case Leaf => 0; case Node(l, _, r) => 1 + (l.depth max r.depth) } 
+  def fold[B](z: B)(f: (B, A, B) => B): B = this match { case Leaf => z; case Node(l, v, r) => f(l.fold(z)(f), v, r.fold(z)(f)) } }
+case object Leaf extends Tree[Nothing]
+case class Node[A](l: Tree[A], v: A, r: Tree[A]) extends Tree[A]
+object T extends App { val t = List(5, 2, 8, 1, 9).foldLeft(Leaf: Tree[Int])((t, x) => t.insert(x)); println(t.toList); println(t.depth); println(t.fold(0)(_ + _ + _)); println(t) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "List(1, 2, 5, 8, 9)\n3\n25\nNode(Node(Node(Leaf,1,Leaf),2,Leaf),5,Node(Leaf,8,Node(Leaf,9,Leaf)))\n");
+}
+
+#[test]
+fn higher_kinded_type_class() {
+    // A `Monad[F[_]]` instance selected by the type constructor of the argument.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"trait Functor[F[_]] { def map[A, B](fa: F[A])(f: A => B): F[B] }
+trait Monad[F[_]] extends Functor[F] { def pure[A](a: A): F[A]; def flatMap[A, B](fa: F[A])(f: A => F[B]): F[B]; def map[A, B](fa: F[A])(f: A => B): F[B] = flatMap(fa)(a => pure(f(a))) }
+object T extends App { implicit val optM: Monad[Option] = new Monad[Option] { def pure[A](a: A) = Some(a); def flatMap[A, B](fa: Option[A])(f: A => Option[B]) = fa.flatMap(f) }
+  implicit val listM: Monad[List] = new Monad[List] { def pure[A](a: A) = List(a); def flatMap[A, B](fa: List[A])(f: A => List[B]) = fa.flatMap(f) }
+  implicit class MOps[F[_], A](val fa: F[A]) { def mapp[B](f: A => B)(implicit m: Monad[F]) = m.map(fa)(f) }
+  def inc[F[_]](x: F[Int])(implicit m: Monad[F]): F[Int] = m.map(x)(_ + 1); println(inc(Option(1))); println(inc(List(1, 2))); println(optM.flatMap(Some(3))(x => if (x > 2) None else Some(x))); println(List(1).mapp(_ * 3)) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "Some(2)\nList(2, 3)\nNone\nList(3)\n");
+}
+
+#[test]
+fn user_defined_symbolic_operators() {
+    // A run of operator characters is one method name, with SLS precedence and associativity.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"class W(val n: Int) { def |>(o: W) = new W(n * 10 + o.n); def ~(o: W) = new W(n - o.n); def !(o: W) = new W(n + 100); def <+>(o: W) = new W(n + o.n); def ===(o: W) = n == o.n; def &&(o: W) = new W(n & o.n); def ||(o: W) = new W(n | o.n); def ::(o: W) = new W(o.n * 1000 + n); def **(k: Int) = new W(math.pow(n, k).toInt); override def toString = s"W($n)" }
+object T extends App { val a = new W(6); val b = new W(3); println(a |> b); println(a ~ b); println(a ! b); println(a <+> b ** 2); println(a === b); println(a === new W(6)); println(a && b); println(a || b); println(a :: b); println(1 :: 2 :: Nil); println(true && false || true); println(a <+> b |> b); println(a.<+>(b)); println(a.!(b)) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "W(63)\nW(3)\nW(106)\nW(15)\nfalse\ntrue\nW(2)\nW(7)\nW(6003)\nList(1, 2)\ntrue\nW(93)\nW(9)\nW(106)\n");
+}
+
+#[test]
+fn pipe_operator_from_an_implicit_class() {
+    // `x |> f` over any receiver.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"object T extends App { implicit class Pipe[A](val a: A) { def |>[B](f: A => B): B = f(a); def tap2(f: A => Unit): A = { f(a); a } }
+  def inc(x: Int) = x + 1; println(3 |> inc |> (_ * 2)); println("x" |> (_.length)); println(List(1, 2) |> (_.sum)); println(5.tap2(x => println(s"got $x")) + 1); val r = List(3, 1, 2) |> (_.sorted) |> (_.map(_ * 2)); println(r) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "8\n1\n3\ngot 5\n6\nList(2, 4, 6)\n");
+}
+
+#[test]
+fn user_declared_assignment_operators() {
+    // `+=`, `-=`, `*=`, `:=` and `++=` declared by a class or object are called, not expanded.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"class Counter { var n = 0; val log = scala.collection.mutable.ListBuffer[String](); def +=(k: Int): Counter = { n += k; log += s"+$k"; this }; def -=(k: Int): Unit = { n -= k; log += s"-$k" }; def *=(k: Int): Unit = n *= k; def :=(k: Int): Unit = n = k; def ++=(ks: Seq[Int]): Counter = { ks.foreach(this += _); this } }
+class Holder { val c = new Counter; var m = 5 }
+object Reg { var xs = List[Int](); def +=(x: Int): Unit = xs = x :: xs }
+object T extends App { val c = new Counter; c += 5; c -= 2; c *= 4; println(c.n); c := 7; println(c.n); c ++= Seq(1, 2, 3); println(c.n); println(c.log); val h = new Holder; h.c += 3; h.m += 1; h.m *= 2; println(h.c.n); println(h.m); Reg += 1; Reg += 2; println(Reg.xs); var i = 1; i += 1; i *= 3; i -= 1; println(i); var w = new Counter; w += 9; println(w.n) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(
+        out,
+        "12\n7\n13\nListBuffer(+5, -2, +1, +2, +3)\n3\n12\nList(2, 1)\n5\n9\n"
+    );
+}
+
+#[test]
+fn derived_type_class_instances() {
+    // `implicit def` instances for lists, options and pairs, resolved recursively.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(r#"trait Show[A] { def show(a: A): String }
+object Show { def apply[A](implicit s: Show[A]): Show[A] = s
+  def instance[A](f: A => String): Show[A] = new Show[A] { def show(a: A) = f(a) }
+  implicit val int: Show[Int] = instance(i => s"int $i")
+  implicit val str: Show[String] = instance(s => "\"" + s + "\"")
+  implicit def list[A](implicit s: Show[A]): Show[List[A]] = instance(xs => xs.map(s.show).mkString("[", ",", "]"))
+  implicit def opt[A: Show]: Show[Option[A]] = instance { case Some(a) => "some " + Show[A].show(a); case None => "none" }
+  implicit def pair[A, B](implicit a: Show[A], b: Show[B]): Show[(A, B)] = instance(p => a.show(p._1) + "/" + b.show(p._2)) }
+object T extends App { implicit class Ops[A](val a: A) extends AnyVal { def shown(implicit s: Show[A]): String = s.show(a) }
+  println(Show[Int].show(3)); println(Show[List[Int]].show(List(1, 2))); println(Show[(Int, String)].show((1, "a"))); println(Show[List[(String, Option[Int])]].show(List(("k", Some(1)), ("z", None)))); println(1.shown); println("q".shown); def p[A: Show](a: A) = println(implicitly[Show[A]].show(a)); p(4); p(List("a", "b")) }"#);
+    assert!(ok, "{out}");
+    assert_eq!(out, "int 3\n[int 1,int 2]\nint 1/\"a\"\n[\"k\"/some int 1,\"z\"/none]\nint 1\n\"q\"\nint 4\n[\"a\",\"b\"]\n");
+}
+
+#[test]
+fn explicit_type_argument_selects_the_instance() {
+    // `get[Int](k)` picks the `Decoder[Int]`.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"trait Decoder[A] { def decode(s: String): Either[String, A] }
+object Decoder { implicit val i: Decoder[Int] = new Decoder[Int] { def decode(s: String) = s.toIntOption.toRight(s"bad int: $s") }
+  implicit val b: Decoder[Boolean] = new Decoder[Boolean] { def decode(s: String) = s.toBooleanOption.toRight(s"bad bool: $s") } }
+object Conf { val m = Map("port" -> "80", "debug" -> "true", "x" -> "y"); def get[A](k: String)(implicit d: Decoder[A]): Either[String, A] = m.get(k).toRight(s"missing $k").flatMap(d.decode); def parse[A: Decoder](s: String): Either[String, A] = implicitly[Decoder[A]].decode(s) }
+object T extends App { println(Conf.get[Int]("port")); println(Conf.get[Boolean]("debug")); println(Conf.get[Int]("x")); println(Conf.get[Int]("nope")); println(Conf.parse[Int]("12")); println(Conf.parse[Boolean]("12")); val r = for { p <- Conf.get[Int]("port"); d <- Conf.get[Boolean]("debug") } yield (p, d); println(r) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "Right(80)\nRight(true)\nLeft(bad int: y)\nLeft(missing nope)\nRight(12)\nLeft(bad bool: 12)\nRight((80,true))\n");
+}
+
+#[test]
+fn parser_combinators() {
+    // `~`, `~>`, `<~` and `|` with by-name operands.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"trait Parser[+A] { self => def run(s: String): Option[(A, String)]; def map[B](f: A => B): Parser[B] = new Parser[B] { def run(s: String) = self.run(s).map { case (a, r) => (f(a), r) } }
+  def flatMap[B](f: A => Parser[B]): Parser[B] = new Parser[B] { def run(s: String) = self.run(s).flatMap { case (a, r) => f(a).run(r) } }
+  def |[B >: A](o: => Parser[B]): Parser[B] = new Parser[B] { def run(s: String) = self.run(s).orElse(o.run(s)) }
+  def ~[B](o: => Parser[B]): Parser[(A, B)] = for { a <- self; b <- o } yield (a, b)
+  def ~>[B](o: => Parser[B]): Parser[B] = (this ~ o).map(_._2); def <~[B](o: => Parser[B]): Parser[A] = (this ~ o).map(_._1)
+  def many: Parser[List[A]] = new Parser[List[A]] { def run(s: String): Option[(List[A], String)] = self.run(s) match { case None => Some((Nil, s)); case Some((a, r)) => this.run(r).map { case (as, r2) => (a :: as, r2) } } } }
+object P { def ch(p: Char => Boolean): Parser[Char] = new Parser[Char] { def run(s: String) = if (s.nonEmpty && p(s.head)) Some((s.head, s.tail)) else None }
+  def lit(c: Char) = ch(_ == c); val num: Parser[Int] = (ch(_.isDigit) ~ ch(_.isDigit).many).map { case (a, b) => (a :: b).mkString.toInt }
+  def expr: Parser[Int] = (term ~ (lit('+') ~> term | (lit('-') ~> term).map(x => -x)).many).map { case (a, xs) => a + xs.sum }
+  def term: Parser[Int] = (fac ~ (lit('*') ~> fac).many).map { case (a, xs) => xs.foldLeft(a)(_ * _) }
+  def fac: Parser[Int] = num | lit('(') ~> expr <~ lit(')') }
+object T extends App { println(P.expr.run("2+3*(4-1)-5")); println(P.expr.run("12*2)")); println(P.expr.run("x")) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "Some((6,))\nSome((24,)))\nNone\n");
+}
+
+#[test]
+fn constructor_parameter_modifiers() {
+    // `private val`, `protected val`, `private[this] var` and `override val` parameters.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"class A(private val x: Int, protected val w: Int = 2, private[this] var z: Int = 9) { def y = x + w; def bump() = { z += 1; z } }
+class B[T](private val x: T)(implicit val o: Ordering[T]) { def lt(p: T) = o.lt(x, p) }
+abstract class P(val n: Int) { def d: String = s"P$n" }
+class Q(override val n: Int, final val k: String) extends P(n) { override def d = super.d + k }
+object T extends App { val a = new A(3); println(a.y); println(a.bump()); println(a.bump()); println(new B(3).lt(4)); println(new Q(1, "z").d); implicit class S(private val s: String) { def shout = s.toUpperCase + "!" }; println("hi".shout) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "5\n10\n11\ntrue\nP1z\nHI!\n");
+}
+
+#[test]
+fn collection_builders() {
+    // `List`/`Vector`/`Map`/`Set`/`Array` `.newBuilder` and `result()`.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"object T extends App { val b = List.newBuilder[Int]; b += 1; b ++= Seq(2, 3); println(b.result()); val v = Vector.newBuilder[String]; v += "a" += "b"; println(v.result()); val m = Map.newBuilder[String, Int]; m += "a" -> 1; m += (("b", 2)); m += "a" -> 3; println(m.result()); val s = Set.newBuilder[Int]; for (i <- 1 to 5) s += i % 3; println(s.result()); val a = Array.newBuilder[Int]; a.addOne(4); a.sizeHint(10); println(a.result().sum); b.clear(); println(b.result()); def coll(n: Int): List[Int] = { val out = List.newBuilder[Int]; var i = 0; while (i < n) { out += i * i; i += 1 }; out.result() }; println(coll(4)) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "List(1, 2, 3)\nVector(a, b)\nMap(a -> 3, b -> 2)\nSet(1, 2, 0)\n4\nList()\nList(0, 1, 4, 9)\n");
+}
+
+#[test]
+fn left_operand_enriched_by_conversion() {
+    // `1 + c` and `2.5 * c` through implicit conversions in the companion.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"case class C(re: Double, im: Double) { def +(o: C) = C(re + o.re, im + o.im); def *(o: C) = C(re * o.re - im * o.im, re * o.im + im * o.re); override def toString = s"${re}+${im}i" }
+object C { implicit def fromInt(i: Int): C = C(i, 0); implicit def fromD(d: Double): C = C(d, 0) }
+object T extends App { import C._; val i = C(0, 1); println(1 + C(2, 3)); println(C(2, 3) + 1); println(2.5 * i); println(i * i); println(3 + 4 * i); implicit class Rep(n: Int) { def times(f: => Unit): Unit = (1 to n).foreach(_ => f) }; 2.times(println("x")); implicit class DOps(k: Double) { def %%(o: Double) = k * 100 + o }; println(1.5 %% 2.0) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(
+        out,
+        "3.0+3.0i\n3.0+3.0i\n0.0+2.5i\n-1.0+0.0i\n3.0+4.0i\nx\nx\n152.0\n"
+    );
+}
+
+#[test]
+fn constructor_implicit_clause() {
+    // A class's implicit clause or context bound is filled at `new` and is a given in its members.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"class SortedBag[T: Ordering](init: Seq[T]) { private var xs = init.sorted; def add(t: T): Unit = xs = (t +: xs).sorted; def top: T = xs.max; override def toString = xs.mkString("<", " ", ">") }
+trait Log { def log(s: String): Unit }
+class Svc(name: String)(implicit l: Log) { def run(): Unit = l.log(s"$name run"); def viaHelper(): Unit = helper("h"); private def helper(s: String)(implicit g: Log): Unit = g.log(name + s) }
+class Num2[T](a: T, b: T)(using n: Numeric[T]) { def sum: T = n.plus(a, b); def dbl = n.toDouble(a) }
+object T extends App { val b = new SortedBag(List(3, 1, 2)); b.add(0); println(b); println(b.top); println(new SortedBag(Seq("z", "y"))); implicit val l: Log = new Log { def log(s: String) = println("LOG " + s) }; val s = new Svc("a"); s.run(); s.viaHelper(); println(new Num2(1, 2).sum); println(new Num2(1.5, 2.0).dbl); case class R[T: Ordering](a: T, b: T) { def lo: T = if (implicitly[Ordering[T]].lt(a, b)) a else b }; println(R(5, 4).lo); println(R("a", "b")) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(
+        out,
+        "<0 1 2 3>\n3\n<y z>\nLOG a run\nLOG ah\n3\n1.5\n4\nR(a,b)\n"
+    );
+}
+
+#[test]
+fn assignment_operators_chain() {
+    // `b += 1 += 2` applies to the left, and mixes with arithmetic assignment.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"object T extends App { val b = scala.collection.mutable.ListBuffer[Int](); b += 1 += 2 += 3; println(b); val sb = new StringBuilder; sb ++= "ab" ++= "cd"; sb += 'e' += 'f'; println(sb); val m = scala.collection.mutable.Map[String, Int](); m += "a" -> 1 += "b" -> 2; println(m.toList.sorted); var n = 1; n += 2 + 3; n *= 2; println(n); b -= 1 += 9; println(b); val s = scala.collection.mutable.Set[Int](); println((s += 4).size); n += (if (n > 3) 1 else 2); println(n); val fs = List[Int => Unit](x => n += x, x => n -= 1); fs.foreach(_(10)); println(n) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(
+        out,
+        "ListBuffer(1, 2, 3)\nabcdef\nList((a,1), (b,2))\n12\nListBuffer(2, 3, 9)\n1\n13\n22\n"
+    );
+}
+
+#[test]
+fn instance_of_a_subclass_type_class() {
+    // A `Monoid[A]` answers a `Semigroup[A]`, conditional instances included.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(r#"trait Semigroup[A] { def combine(x: A, y: A): A }
+trait Monoid[A] extends Semigroup[A] { def zero: A }
+object Instances { implicit val sumInt: Monoid[Int] = new Monoid[Int] { def zero = 0; def combine(x: Int, y: Int) = x + y }; implicit def mapM[K, V](implicit v: Semigroup[V]): Monoid[Map[K, V]] = new Monoid[Map[K, V]] { def zero = Map.empty; def combine(x: Map[K, V], y: Map[K, V]) = y.foldLeft(x) { case (m, (k, a)) => m + (k -> m.get(k).fold(a)(v.combine(_, a))) } }
+  implicit class SemiOps[A](private val x: A) { def |+|(y: A)(implicit s: Semigroup[A]): A = s.combine(x, y) } }
+object T extends App { import Instances._; println(1 |+| 2); println(Map("a" -> 1) |+| Map("a" -> 2, "b" -> 3)); def all[A](xs: List[A])(implicit m: Monoid[A]): A = xs.foldLeft(m.zero)(m.combine); println(all(List(1, 2, 3))); println(all(List(Map("x" -> 1), Map("x" -> 5)))) }"#);
+    assert!(ok, "{out}");
+    assert_eq!(out, "3\nMap(a -> 3, b -> 3)\n6\nMap(x -> 6)\n");
+}
+
+#[test]
+fn companion_members_imported_bare() {
+    // `import V2._` binds the companion's `val`s, conversions and `Double * V2`.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"case class V2(x: Double, y: Double) { def +(o: V2) = V2(x + o.x, y + o.y); def *(k: Double) = V2(x * k, y * k); def len = math.hypot(x, y) }
+object V2 { val Zero = V2(0, 0); implicit class DOps(val k: Double) { def *(v: V2): V2 = v * k }; implicit def tup(t: (Double, Double)): V2 = V2(t._1, t._2); implicit val ord: Ordering[V2] = Ordering.by(_.len) }
+object T extends App { import V2._; println(V2(1, 2) + V2(3, 4) * 2); println(2.0 * V2(1, 1)); println(V2(1, 1) + ((2.0, 3.0))); println(List(V2(3, 4), V2(1, 0)).max); println(List(V2(3, 4), V2(1, 0)).sorted.head); println(List(V2(1, 2), V2(3, 4)).foldLeft(Zero)(_ + _)); println(V2(3, 4).len); var p = V2(1, 1); p += V2(1, 1); p *= 3; println(p); println(V2(1, 2) == V2(1.0, 2.0)) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "V2(7.0,10.0)\nV2(2.0,2.0)\nV2(3.0,4.0)\nV2(3.0,4.0)\nV2(1.0,0.0)\nV2(4.0,6.0)\n5.0\nV2(6.0,6.0)\ntrue\n");
+}
+
+#[test]
+fn indexed_op_assign_on_a_user_class() {
+    // `m(i, j) += k` goes through the class's `apply` and `update`.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(r#"import scala.collection.mutable
+object T extends App { class Matrix(val r: Int, val c: Int) { private val d = Array.ofDim[Int](r, c); def apply(i: Int, j: Int): Int = d(i)(j); def update(i: Int, j: Int, v: Int): Unit = d(i)(j) = v; def t: Matrix = { val m = new Matrix(c, r); for (i <- 0 until r; j <- 0 until c) m(j, i) = this(i, j); m }; override def toString = d.map(_.mkString(" ")).mkString("\n") }
+  val m = new Matrix(2, 3); for (i <- 0 until 2; j <- 0 until 3) m(i, j) = i * 3 + j; println(m); println(m.t); m(1, 1) += 10; println(m(1, 1)); val memo = mutable.HashMap[Int, BigInt](); def fib(n: Int): BigInt = memo.getOrElseUpdate(n, if (n < 2) n else fib(n - 1) + fib(n - 2)); println(fib(90)); val a = Array(5, 3, 1); scala.util.Sorting.quickSort(a); println(a.mkString(",")); println(a.map(_ * 2).toSeq); val g = Array.fill(2, 2)('.'); g(0)(1) = '#'; println(g.map(_.mkString).mkString("/")); println(a.indices.map(i => a(i) * i).sum); println(a.zip(a.tail).map { case (x, y) => y - x }.toList) }"#);
+    assert!(ok, "{out}");
+    assert_eq!(out, "0 1 2\n3 4 5\n0 3\n1 4\n2 5\n14\n2880067194370816120\n1,3,5\nArraySeq(2, 6, 10)\n.#/..\n13\nList(2, 2)\n");
+}
+
+#[test]
+fn state_monad() {
+    // A trait whose combinators build themselves through the companion's `apply`.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"object T extends App { trait State[S, A] { def run(s: S): (A, S); def flatMap[B](f: A => State[S, B]): State[S, B] = State { s => val (a, s2) = run(s); f(a).run(s2) }; def map[B](f: A => B): State[S, B] = flatMap(a => State.pure(f(a))) }
+  object State { def apply[S, A](f: S => (A, S)): State[S, A] = new State[S, A] { def run(s: S) = f(s) }; def pure[S, A](a: A): State[S, A] = State(s => (a, s)); def get[S]: State[S, S] = State(s => (s, s)); def put[S](s: S): State[S, Unit] = State(_ => ((), s)); def modify[S](f: S => S): State[S, Unit] = for { s <- get[S]; _ <- put(f(s)) } yield () }
+  val counter = for { a <- State.get[Int]; _ <- State.put(a + 1); b <- State.get[Int]; _ <- State.modify[Int](_ * 10) } yield s"$a-$b"; println(counter.run(4)); def sequence[S, A](xs: List[State[S, A]]): State[S, List[A]] = xs.foldRight(State.pure[S, List[A]](Nil))((x, acc) => for { h <- x; t <- acc } yield h :: t); val next: State[Int, Int] = State(s => (s * s, s + 1)); println(sequence(List.fill(4)(next)).run(1)) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "(4-5,50)\n(List(1, 4, 9, 16),5)\n");
+}

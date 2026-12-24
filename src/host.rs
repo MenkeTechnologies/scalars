@@ -2152,6 +2152,9 @@ enum SeqKind {
     /// `scala.collection.mutable.ArrayDeque` — growable at both ends
     /// (`prepend`/`append`, `removeHead`/`removeLast`).
     ArrayDeque,
+    /// What `Vector.newBuilder` and its kin answer: elements added in order,
+    /// which `result()` turns into the collection named.
+    Builder(Built),
     /// `scala.collection.mutable.PriorityQueue` — a binary MAX-HEAP in an array.
     /// Its stored order is the raw heap array, which is what `toString` and
     /// iteration expose: `PriorityQueue(3,1,4,1,5,9,2,6)` prints
@@ -2219,6 +2222,44 @@ enum SeqKind {
     },
 }
 
+/// The collection a [`SeqKind::Builder`] builds.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Built {
+    Vector,
+    Set,
+    Map,
+    Array,
+}
+
+impl Built {
+    /// The builder of a companion's `newBuilder`, by the companion's name.
+    fn of(owner: &str) -> Option<Built> {
+        Some(match owner {
+            "Vector" | "IndexedSeq" => Built::Vector,
+            "Set" => Built::Set,
+            "Map" => Built::Map,
+            "Array" => Built::Array,
+            _ => return None,
+        })
+    }
+
+    /// `result()`: the collection of the elements added.
+    fn build(self, items: Vec<Value>) -> Value {
+        match self {
+            Built::Vector => new_seq(SeqKind::Vector, items),
+            Built::Set => new_set(HashRep::Small, items),
+            Built::Array => new_seq(SeqKind::Array, items),
+            Built::Map => {
+                let mut entries = Vec::with_capacity(items.len());
+                for pair in items.iter().filter_map(as_seq_or_tuple) {
+                    map_put(&mut entries, pair[0].clone(), pair[1].clone());
+                }
+                new_map(HashRep::Small, entries)
+            }
+        }
+    }
+}
+
 /// Which empty-receiver access [`SeqKind::empty_fault`] is reporting. The four
 /// share one message shape per kind but not one wording, so the op is a
 /// parameter rather than four near-duplicate tables.
@@ -2268,6 +2309,7 @@ impl SeqKind {
             SeqKind::Stack => "Stack",
             SeqKind::ArrayDeque => "ArrayDeque",
             SeqKind::PriorityQueue => "PriorityQueue",
+            SeqKind::Builder(_) => "Builder",
             SeqKind::StrBuf => "StringBuilder",
             SeqKind::WrappedStr => "WrappedString",
             SeqKind::JStream => "Stream",
@@ -2372,6 +2414,7 @@ impl SeqKind {
             | SeqKind::Iterable
             | SeqKind::Iterator
             | SeqKind::JStream
+            | SeqKind::Builder(_)
             | SeqKind::JavaOptional(_)
             | SeqKind::JavaList
             | SeqKind::JavaMap
@@ -2457,6 +2500,7 @@ impl SeqKind {
                 | SeqKind::Queue
                 | SeqKind::Stack
                 | SeqKind::ArrayDeque
+                | SeqKind::Builder(_)
                 | SeqKind::StrBuf
         )
     }
@@ -4810,6 +4854,11 @@ fn b_from_seq(vm: &mut VM, _argc: u8) -> Value {
         "immutable.Queue" => new_seq(SeqKind::ImmQueue, items),
         "Stack" => new_seq(SeqKind::Stack, items),
         "ArrayDeque" => new_seq(SeqKind::ArrayDeque, items),
+        // `List.newBuilder` IS a `ListBuffer` in the library.
+        _ if ctor.ends_with(".newBuilder") => {
+            let built = Built::of(ctor.trim_end_matches(".newBuilder"));
+            new_seq(built.map_or(SeqKind::ListBuffer, SeqKind::Builder), items)
+        }
         "PriorityQueue" => new_priority_queue_vm(vm, items),
         "StringBuilder" => new_seq(SeqKind::StrBuf, items.iter().flat_map(str_chars).collect()),
         "Set" => new_set(HashRep::Small, items),
@@ -5317,7 +5366,8 @@ fn b_make_mutmap(vm: &mut VM, argc: u8) -> Value {
 /// other reads that answer off a tag.
 fn b_is_growable(vm: &mut VM, _argc: u8) -> Value {
     let v = vm.pop();
-    let mutable_seq = with_seq(&v, |k, _| k.is_mutable()).unwrap_or(false);
+    let mutable_seq =
+        with_seq(&v, |k, _| k.is_mutable() || k == SeqKind::PriorityQueue).unwrap_or(false);
     let mutable_map = with_map(&v, |rep, _| rep.is_in_place()).unwrap_or(false);
     Value::bool(mutable_seq || mutable_map)
 }
@@ -10761,10 +10811,18 @@ fn mut_seq_method(
             set_seq_items(recv, kind, out);
             Some(Ok(Value::Undef))
         }
-        // `result()` freezes the builder's contents into a `String`.
-        ("result", 0) if strbuf => Some(Ok(Value::str(
-            items.iter().map(scala_str).collect::<String>(),
-        ))),
+        ("result", 0) if kind == SeqKind::ListBuffer => {
+            Some(Ok(new_seq(SeqKind::List, items.to_vec())))
+        }
+        ("result", 0) if kind == SeqKind::ArrayBuffer => Some(me()),
+        ("result", 0) => match kind {
+            SeqKind::Builder(built) => Some(Ok(built.build(items.to_vec()))),
+            SeqKind::StrBuf => Some(Ok(Value::str(
+                items.iter().map(scala_str).collect::<String>(),
+            ))),
+            _ => None,
+        },
+        ("sizeHint", 1 | 2) if buffer => Some(Ok(Value::Undef)),
         // `replace(start, end, str)` / `delete(start, end)` — the JDK's
         // `AbstractStringBuilder` bodies: `end` is clamped to the length, then
         // `0 <= start <= end` is checked (`Preconditions.checkFromToIndex`).

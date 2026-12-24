@@ -100,6 +100,8 @@ pub struct Program {
     /// with { … }`), each declared as the class `name` whose constructor takes
     /// the `using` instances.
     pub cond_givens: Vec<CondGiven>,
+    /// The implicit clause of each class constructor that has one, by class.
+    pub ctor_implicits: HashMap<String, CtorImplicits>,
     /// Implicit CONVERSIONS, as `(from type, to type, how to apply it)`.
     ///
     /// Both spellings land here: `implicit def i2s(i: Int): String` records the
@@ -138,11 +140,26 @@ pub struct Program {
     pub func_owners: HashMap<String, Vec<String>>,
 }
 
+/// The implicit clause of a primary constructor: `class B[T](x: T)(implicit o:
+/// Ordering[T])`, or the context bound `class B[T: Ordering](x: T)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CtorImplicits {
+    /// The position of its first parameter; every later one belongs to it.
+    pub first: usize,
+    /// The class's type parameters, which the parameter types mention.
+    pub tparams: Vec<String>,
+    /// Every parameter's declared type.
+    pub param_tys: Vec<Option<String>>,
+}
+
 /// One conditional given (see [`Program::cond_givens`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CondGiven {
-    /// The class that builds the instance.
+    /// The class that builds the instance, or the `implicit def` that does
+    /// (`Obj.m` for a member of `Obj`) — see [`Self::is_def`].
     pub name: String,
+    /// `true` for an `implicit def`, which is called rather than constructed.
+    pub is_def: bool,
     /// The given's type parameters, which `result` and `needs` mention.
     pub tparams: Vec<String>,
     /// The type it provides, in terms of `tparams` (`Show[List[A]]`).

@@ -710,6 +710,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                     '<' => (Tok::Lt, 1),
                     '>' => (Tok::Gt, 1),
                     '!' => (Tok::Not, 1),
+                    '\\' => (Tok::Op(c.to_string()), 1),
                     other => {
                         return Err(format!(
                             "scalars: unexpected character `{other}` on line {line}"
@@ -717,6 +718,15 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
                     }
                 },
             },
+        };
+        // A run of operator characters is ONE name (SLS 1.1), so a run longer
+        // than the operator matched is a name of the program's own (`|>`,
+        // `<*>`, `:=`).
+        let run = operator_run(&src[i..]);
+        let (kind, adv) = if run.len() > adv && !reserved_run(run) {
+            (Tok::Op(run.to_string()), run.len())
+        } else {
+            (kind, adv)
         };
         push!(kind, line);
         i += adv;
@@ -1002,6 +1012,22 @@ fn opens_region(kind: &Tok, head: Option<&Tok>) -> bool {
         Tok::RParen => matches!(head, Some(Tok::Ident(w)) if w == "extension"),
         _ => false,
     }
+}
+
+/// The operator characters `s` starts with, up to a comment opening among them.
+fn operator_run(s: &str) -> &str {
+    let is_op = |c: char| "!#%&*+-/:<=>?@\\^|~".contains(c);
+    let end = s.find(|c| !is_op(c)).unwrap_or(s.len());
+    let run = &s[..end];
+    let comment = run.find("//").into_iter().chain(run.find("/*")).min();
+    &run[..comment.unwrap_or(end)]
+}
+
+/// Whether an operator run is not a name: a type bound or type-level arrow, or
+/// prefix operators written together (`~-1`).
+fn reserved_run(run: &str) -> bool {
+    matches!(run, "<:" | ">:" | "<%" | "=>>" | "?=>" | "<:<" | "=:=")
+        || run.chars().all(|c| "~!+-".contains(c)) && run.starts_with(['~', '!'])
 }
 
 /// The `n`-byte window at `i`, or `""` when it would run past the end of `src`

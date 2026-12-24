@@ -155,6 +155,8 @@ struct Compiler {
     implicit_classes: HashSet<String>,
     /// See [`Program::cond_givens`].
     cond_givens: Vec<CondGiven>,
+    /// See [`Program::ctor_implicits`].
+    ctor_implicits: HashMap<String, CtorImplicits>,
     /// Each class whose primary constructor has several parameter lists, and the
     /// length of its first (see [`ClassDecl::first_list`]).
     first_lists: HashMap<String, usize>,
@@ -485,6 +487,13 @@ struct Scope {
     boxed: HashSet<String>,
 }
 
+/// The scope a member `def`'s clauses replace while its body is compiled.
+struct MemberClauses {
+    by_name: HashSet<String>,
+    implicits: Vec<(String, String)>,
+    floor: usize,
+}
+
 /// Where a name lives: a frame slot (function-local) or a global.
 #[derive(Clone, Copy)]
 enum Place {
@@ -710,10 +719,23 @@ fn compile_inner(prog: &Program, debug: bool) -> Result<Chunk, String> {
                         None => init.as_ref().map_or(NumTy::Unknown, literal_width),
                     };
                     member_widths.insert(name.clone(), w);
+                    let class = match (ty, init) {
+                        (Some(t), _) => Some(base_type(t)),
+                        (None, Some(Expr::New { name, .. })) => Some(name.clone()),
+                        _ => None,
+                    };
+                    if let Some(t) = class {
+                        field_types.insert(name.clone(), t);
+                    }
                 }
             }
             for m in &anc.methods {
-                match m.ret_ty.as_deref().map(base_type) {
+                match m
+                    .ret_ty
+                    .as_deref()
+                    .map(base_type)
+                    .or_else(|| built_class(&m.body))
+                {
                     Some(t) if by_name.contains_key(t.as_str()) => {
                         result_classes.insert(m.name.clone(), t);
                     }
@@ -929,6 +951,7 @@ fn compile_inner(prog: &Program, debug: bool) -> Result<Chunk, String> {
     // clauses (see [`Compiler::member_call_key`]). No `def` name contains a `$`,
     // so the keys cannot collide with a top-level function.
     let mut member_type_params: Vec<(String, Vec<String>)> = Vec::new();
+    let mut member_ret_ty: Vec<(String, String)> = Vec::new();
     let members = classes
         .iter()
         .map(|cd| (&cd.name, &cd.methods))
@@ -942,6 +965,7 @@ fn compile_inner(prog: &Program, debug: bool) -> Result<Chunk, String> {
             func_sig
                 .entry(key.clone())
                 .or_insert_with(|| (m.params.clone(), m.sig.clone(), m.captured));
+            member_ret_ty.extend(m.ret_ty.clone().map(|t| (key.clone(), t)));
             member_type_params.push((key, m.type_params.clone()));
         }
     }
@@ -989,6 +1013,7 @@ fn compile_inner(prog: &Program, debug: bool) -> Result<Chunk, String> {
         extensions: prog.extensions.clone(),
         implicit_classes: prog.implicit_classes.iter().cloned().collect(),
         cond_givens: prog.cond_givens.clone(),
+        ctor_implicits: prog.ctor_implicits.clone(),
         first_lists: prog
             .classes
             .iter()
@@ -999,6 +1024,7 @@ fn compile_inner(prog: &Program, debug: bool) -> Result<Chunk, String> {
             .functions
             .iter()
             .filter_map(|f| f.ret_ty.clone().map(|t| (f.name.clone(), t)))
+            .chain(member_ret_ty)
             .collect(),
         ret_conv: None,
         func_type_params: prog
@@ -2136,6 +2162,9 @@ impl Compiler {
         if self.classes.contains_key(ctor) || self.objects.contains_key(ctor) {
             return self.construct(ctor, elems, 0);
         }
+        if ctor == PACKED {
+            return self.expr(&elems[0]);
+        }
         // A spread that no repeated parameter consumed. Scala rejects `: _*`
         // anywhere but a varargs argument position, and so does this.
         if ctor == crate::parser::SPREAD {
@@ -3058,6 +3087,7 @@ impl Compiler {
     /// A built-in receiver answers `None`.
     fn member_call_key(&self, recv: &Expr, name: &str, named: bool) -> Option<String> {
         if let Expr::Var(o) = recv {
+            let o = self.companions.get(o).unwrap_or(o);
             if let Some(meta) = self.objects.get(o) {
                 let key = method_sub_name(o, name);
                 return (meta.methods.contains(name) && self.func_sig.contains_key(&key))
@@ -3115,13 +3145,22 @@ impl Compiler {
         let (params, _, captured) = &self.func_sig[key];
         let visible = params.len() - captured;
         let named = args.iter().any(|a| matches!(a, Expr::NamedArg { .. }));
-        if !named && args.len() >= visible {
+        let unpacked = self.unpacked_params(key, args);
+        if !named && args.len() >= visible && unpacked.is_empty() {
             return None;
         }
-        let (adapted, defaulted) = self
+        let (mut adapted, defaulted) = self
             .adapt_args(key, args, line)
             .ok()
             .filter(|(adapted, _)| adapted.len() == visible)?;
+        for i in unpacked {
+            let arg = std::mem::replace(&mut adapted[i], Expr::Null);
+            adapted[i] = Expr::Collection {
+                targs: Vec::new(),
+                ctor: PACKED.to_string(),
+                elems: vec![arg],
+            };
+        }
         let rebound =
             self.rebind_defaults(key, &adapted, &defaulted, Some(recv), |full| Expr::Method {
                 recv: Box::new(Expr::Var("$recv".to_string())),
@@ -3133,6 +3172,42 @@ impl Compiler {
             Some(e) => self.expr(&e),
             None => self.method(recv, name, &adapted, line),
         })
+    }
+
+    /// The positions of `key`'s repeated and by-name parameters for which `args`
+    /// still holds what was written, rather than the sequence or thunk
+    /// [`Self::adapt_member_call`] passes for it.
+    fn unpacked_params(&self, key: &str, args: &[Expr]) -> Vec<usize> {
+        let Some((_, sig, _)) = self.func_sig.get(key) else {
+            return Vec::new();
+        };
+        let packed =
+            |i: usize| matches!(args.get(i), Some(Expr::Collection { ctor, .. }) if ctor == PACKED);
+        (0..sig.len())
+            .filter(|&i| (sig[i].vararg || sig[i].by_name) && !packed(i))
+            .collect()
+    }
+
+    /// `args` completed for a call on `owner`'s `name` that is short of them:
+    /// its implicit clause and its defaults. `None` when nothing is missing,
+    /// when something cannot be supplied, and when a default reads another
+    /// parameter or member, which needs [`Self::adapt_member_call`]'s bindings.
+    fn fill_member_args(
+        &self,
+        owner: &str,
+        name: &str,
+        args: &[Expr],
+        line: u32,
+    ) -> Option<Vec<Expr>> {
+        let key = method_sub_name(owner, name);
+        let (params, _, captured) = self.func_sig.get(&key)?;
+        let visible = params.len() - captured;
+        if args.len() >= visible && self.unpacked_params(&key, args).is_empty() {
+            return None;
+        }
+        let (full, defaulted) = self.adapt_args(&key, args, line).ok()?;
+        let bound = self.rebind_defaults(&key, &full, &defaulted, None, |_| Expr::Null);
+        (full.len() == visible && bound.is_none()).then_some(full)
     }
 
     fn companion_member(&self, recv: &Expr, name: &str) -> Option<String> {
@@ -3674,7 +3749,8 @@ impl Compiler {
                 return Some(Expr::Char(c));
             }
         }
-        if let Some(w) = to.and_then(|t| self.widened(e, t)) {
+        if let Some(w) = to.and_then(|t| self.widened(e, t).or_else(|| self.numeric_widened(e, t)))
+        {
             return Some(w);
         }
         // Predef's `wrapString`: a `String` where a `Seq[Char]` is expected is
@@ -3698,14 +3774,14 @@ impl Compiler {
             return None;
         }
         let to = base_type(to?);
-        let from = self.static_type_name(e)?;
+        let from = normalize_type(&self.static_type_name(e)?);
         if from == to {
             return None;
         }
         let c = self
             .conversions
             .iter()
-            .find(|c| base_type(&c.from) == from && base_type(&c.to) == to)?;
+            .find(|c| base_type(&normalize_type(&c.from)) == from && base_type(&c.to) == to)?;
         Some(if c.is_value {
             Expr::Method {
                 recv: Box::new(Expr::Var(c.via.clone())),
@@ -3714,12 +3790,83 @@ impl Compiler {
                 line: 0,
             }
         } else {
-            Expr::Call {
-                name: c.via.clone(),
-                args: vec![e.clone()],
-                line: 0,
+            let args = vec![e.clone()];
+            match c.via.split_once('.') {
+                Some((owner, name)) => Expr::Method {
+                    recv: Box::new(Expr::Var(owner.to_string())),
+                    name: name.to_string(),
+                    args,
+                    line: 0,
+                },
+                None => Expr::Call {
+                    name: c.via.clone(),
+                    args,
+                    line: 0,
+                },
             }
         })
+    }
+
+    /// `e` widened to the numeric type its position declares, where the value
+    /// alone would not show it: a `Char` reaching an `Int` or `Long` is its
+    /// code, a function literal's result widens as its declared result type
+    /// says, and a sequence literal's elements each widen to the element type.
+    fn numeric_widened(&self, e: &Expr, to: &str) -> Option<Expr> {
+        let to = to.trim();
+        match e {
+            Expr::Lambda {
+                params,
+                body,
+                partial,
+            } => {
+                let result = to.split_once("=>").map(|(_, r)| r.trim())?;
+                if !matches!(result, "Double" | "Float") {
+                    return None;
+                }
+                let widen = if result == "Double" {
+                    "toDouble"
+                } else {
+                    "toFloat"
+                };
+                Some(Expr::Lambda {
+                    params: params.clone(),
+                    body: Box::new(Expr::Method {
+                        recv: body.clone(),
+                        name: widen.to_string(),
+                        args: Vec::new(),
+                        line: 0,
+                    }),
+                    partial: *partial,
+                })
+            }
+            Expr::Collection { ctor, elems, targs } if SEQ_CTORS.contains(&ctor.as_str()) => {
+                let elem = type_arg_of(to).filter(|t| matches!(t.as_str(), "Int" | "Long"))?;
+                let widened: Vec<_> = elems
+                    .iter()
+                    .map(|x| self.numeric_widened(x, &elem))
+                    .collect();
+                if widened.iter().all(Option::is_none) {
+                    return None;
+                }
+                let elems = elems.iter().zip(widened);
+                Some(Expr::Collection {
+                    targs: targs.clone(),
+                    ctor: ctor.clone(),
+                    elems: elems.map(|(x, w)| w.unwrap_or_else(|| x.clone())).collect(),
+                })
+            }
+            _ if matches!(to, "Int" | "Long")
+                && self.static_type_name(e).as_deref() == Some("Char") =>
+            {
+                Some(Expr::Method {
+                    recv: Box::new(e.clone()),
+                    name: "toInt".to_string(),
+                    args: Vec::new(),
+                    line: 0,
+                })
+            }
+            _ => None,
+        }
     }
 
     /// The `LazyList` a factory call builds, as the synthetic constructor call
@@ -3960,6 +4107,12 @@ impl Compiler {
         let chain = candidates.iter().rev().fold(member, |els, (rt, f)| {
             let mut full = vec![r.clone()];
             full.extend_from_slice(&args);
+            // The implicit clause is resolved against the receiver as written,
+            // whose static type the temporary does not carry.
+            let written: Vec<Expr> = std::iter::once(recv).chain(&args).cloned().collect();
+            if let Some(filled) = self.implicit_args(f, &written) {
+                full.extend_from_slice(&filled[written.len()..]);
+            }
             let call = Expr::Call {
                 name: f.clone(),
                 args: full,
@@ -4085,9 +4238,10 @@ impl Compiler {
                 ["io", "StdIn"] | ["scala", "io", "StdIn"] => STDIN_MEMBERS.contains(&name),
                 // `import Color._` — a program's own object: its members, and
                 // the types declared inside it, are bare names.
+                // A class's companion is held under its internal name.
                 [obj] => self
                     .objects
-                    .get(*obj)
+                    .get(self.companions.get(*obj).map_or(*obj, String::as_str))
                     .is_some_and(|m| m.vals.contains(name) || m.methods.contains(name)),
                 _ => false,
             };
@@ -4593,6 +4747,39 @@ impl Compiler {
         Ok(())
     }
 
+    /// `target op= value` where the target's class (or the singleton it names)
+    /// declares `op=` itself: that member is called, and nothing is assigned
+    /// (SLS 6.12.4). A `val` of a class not known here can mean nothing else.
+    fn member_assign(
+        &mut self,
+        target: &Expr,
+        op: AssignOp,
+        value: &Expr,
+        line: u32,
+    ) -> Result<bool, String> {
+        if op == AssignOp::Assign || self.method_index.is_empty() && self.objects.is_empty() {
+            return Ok(false);
+        }
+        let method = assign_op_method(op);
+        let class = match (target, &self.current_class) {
+            (Expr::Var(this), Some((class, _))) if this == "this" => Some(class.clone()),
+            _ => self.class_of(target),
+        };
+        let declares = match class {
+            Some(class) => self.class_defines_method(&class, method),
+            None => matches!(target, Expr::Var(n)
+                if self.objects.get(n).is_some_and(|o| o.methods.contains(method))
+                    || self.vals.get(n) == Some(&true) && self.method_index.contains_key(method)),
+        };
+        if !declares {
+            return Ok(false);
+        }
+        self.method(target, method, std::slice::from_ref(value), line)?;
+        self.assign_result_is_stack_top();
+        self.b.emit(Op::Pop, 0);
+        Ok(true)
+    }
+
     /// Lower an assignment whose target is a plain name — `x = e`, `x += e`.
     ///
     /// Four targets hide behind one name, and which one it is depends on where
@@ -4606,6 +4793,9 @@ impl Compiler {
         value: &Expr,
         line: u32,
     ) -> Result<(), String> {
+        if self.member_assign(&Expr::Var(name.to_string()), op, value, line)? {
+            return Ok(());
+        }
         // Scala rejects reassignment to a `val` at compile time; so do
         // we — except for `+=`/`-=`, which on a `val` can only be the
         // growable-collection method (`val buf = ListBuffer(); buf += x`
@@ -4726,6 +4916,9 @@ impl Compiler {
         value: &Expr,
         stmt_line: u32,
     ) -> Result<(), String> {
+        if self.member_assign(place, op, value, stmt_line)? {
+            return Ok(());
+        }
         let (recv, args, line) = match place {
             // `a(i)` reaches here as a bare call from `primary`, or as an
             // `apply` on a computed receiver (`xs.head(i)`) — the same two
@@ -4766,6 +4959,23 @@ impl Compiler {
             let s = self.declare_place(&format!(" pa_a{n}_{i}"));
             self.emit_store(s);
             idx.push(s);
+        }
+        // A class of the program may be the receiver: both halves are then its
+        // own members, dispatched as any call to them is.
+        if self.method_index.contains_key("update") {
+            let held = Expr::Var(format!(" pa_r{n}"));
+            let mut at: Vec<Expr> = (0..idx.len())
+                .map(|i| Expr::Var(format!(" pa_a{n}_{i}")))
+                .collect();
+            self.method(&held, "apply", &at, line)?;
+            self.compound_tail(op, value, NumTy::Unknown, None)?;
+            let updated = format!(" pa_v{n}");
+            let place = self.declare_place(&updated);
+            self.emit_store(place);
+            at.push(Expr::Var(updated));
+            self.method(&held, "update", &at, line)?;
+            self.b.emit(Op::Pop, 0);
+            return Ok(());
         }
         // `recv.update(idx…, recv.apply(idx…) op value)` — the update call's
         // receiver and indices are pushed first, then the new element value.
@@ -5095,6 +5305,16 @@ impl Compiler {
     /// The bulk method a varargs call on a library collection with a trailing
     /// `xs: _*` argument lowers to, and its arguments with the spread unwrapped.
     fn library_spread(&self, name: &str, args: &[Expr]) -> Option<(&'static str, Vec<Expr>)> {
+        let user_declared = self.classes.values().any(|c| c.responds.contains(name))
+            || self.objects.values().any(|o| o.methods.contains(name));
+        if user_declared {
+            return None;
+        }
+        Self::bulk_spread(name, args)
+    }
+
+    /// [`Self::library_spread`] whatever the program declares.
+    fn bulk_spread(name: &str, args: &[Expr]) -> Option<(&'static str, Vec<Expr>)> {
         let bulk = match name {
             "append" => "appendAll",
             "prepend" => "prependAll",
@@ -5110,11 +5330,6 @@ impl Compiler {
         // `String.format(fmt, xs: _*)` reaches here with the format among the
         // leading arguments; its own lowering re-enters with `fmt` as receiver.
         if bulk == crate::host::FORMAT_SPREAD && !init.is_empty() {
-            return None;
-        }
-        let user_declared = self.classes.values().any(|c| c.responds.contains(name))
-            || self.objects.values().any(|o| o.methods.contains(name));
-        if user_declared {
             return None;
         }
         let mut out = init.to_vec();
@@ -5230,7 +5445,8 @@ impl Compiler {
                 line,
             });
         }
-        let args = self.adapt_ctor_args(name, args, line)?;
+        let filled = self.ctor_implicit_args(name, args, line)?;
+        let args = self.adapt_ctor_args(name, filled.as_deref().unwrap_or(args), line)?;
         if args.len() != arity {
             return Err(format!(
                 "scalars: {name} takes {arity} constructor argument(s), found {} (line {line})",
@@ -5244,6 +5460,39 @@ impl Compiler {
         self.b
             .emit(Op::Call(nidx, (args.len() + captures.len()) as u8), line);
         Ok(())
+    }
+
+    /// A construction's arguments with the constructor's implicit clause added,
+    /// when only that clause is missing.
+    fn ctor_implicit_args(
+        &self,
+        class: &str,
+        args: &[Expr],
+        line: u32,
+    ) -> Result<Option<Vec<Expr>>, String> {
+        let Some(clause) = self.ctor_implicits.get(class) else {
+            return Ok(None);
+        };
+        if args.len() != clause.first {
+            return Ok(None);
+        }
+        let mut subst = Vec::new();
+        for (ty, arg) in clause.param_tys.iter().zip(args) {
+            if let (Some(ty), Some(actual)) = (ty, self.static_type_name(arg)) {
+                let (ty, actual) = (normalize_type(ty), normalize_type(&actual));
+                unify_type(&ty, &actual, &clause.tparams, &mut subst);
+            }
+        }
+        let mut out = args.to_vec();
+        for ty in clause.param_tys[clause.first..].iter().flatten() {
+            let ty = substitute_type(ty, &subst);
+            let found = self.resolve_implicit(&ty, line).or_else(|e| {
+                let other = library_instance(&ty).or_else(|| self.sole_instance(&ty));
+                other.ok_or(e)
+            })?;
+            out.push(found);
+        }
+        Ok(Some(out))
     }
 
     /// The same for a CONSTRUCTOR: place named arguments and splice the default
@@ -5440,6 +5689,13 @@ impl Compiler {
             .enumerate()
             .filter(|(_, (_, t))| normalize_type(t) == ty)
             .collect();
+        let all = if all.is_empty() {
+            let provides = |t: &str| self.as_supertype(t, &ty).as_deref() == Some(ty.as_str());
+            let given = self.implicits.iter().enumerate();
+            given.filter(|(_, (_, t))| provides(t)).collect()
+        } else {
+            all
+        };
         // The innermost scope's candidates shadow the outer ones.
         let local: Vec<&(String, String)> = all
             .iter()
@@ -5471,6 +5727,40 @@ impl Compiler {
         }
     }
 
+    /// The instance type `t` seen as the class that `wanted` names, when `t`'s
+    /// class extends it: a `Monoid[Int]` is a `Semigroup[Int]`, the type
+    /// argument passed on.
+    fn as_supertype(&self, t: &str, wanted: &str) -> Option<String> {
+        let t = normalize_type(t);
+        let (class, args) = t.split_once('[')?;
+        let base = wanted.split('[').next()?;
+        let supers = &self.classes.get(class)?.supers;
+        supers
+            .iter()
+            .any(|s| s == base)
+            .then(|| format!("{base}[{args}"))
+    }
+
+    /// The one instance of `ty`'s type class in the program, for a `ty` whose
+    /// argument is a type parameter this frontend could not bind (a class's own
+    /// `A`): with a single candidate, the one the reference accepted.
+    fn sole_instance(&self, ty: &str) -> Option<Expr> {
+        let ty = normalize_type(ty);
+        let (class, arg) = ty.split_once('[')?;
+        let arg = arg.strip_suffix(']')?;
+        if arg.len() > 2 || !arg.starts_with(char::is_uppercase) || self.classes.contains_key(arg) {
+            return None;
+        }
+        let mut hits = self
+            .implicits
+            .iter()
+            .filter(|(_, t)| normalize_type(t).split('[').next() == Some(class));
+        match (hits.next(), hits.next()) {
+            (Some((name, _)), None) => Some(implicit_ref(name, 0)),
+            _ => None,
+        }
+    }
+
     /// An instance of `ty` built from a CONDITIONAL given (see
     /// [`Program::cond_givens`]): the first whose result type unifies with
     /// `ty`, constructed with each of its `using` instances resolved in turn
@@ -5482,7 +5772,10 @@ impl Compiler {
         }
         for cg in &self.cond_givens {
             let mut subst: Vec<(String, String)> = Vec::new();
-            if !unify_type(&normalize_type(&cg.result), ty, &cg.tparams, &mut subst) {
+            let result = self
+                .as_supertype(&cg.result, ty)
+                .unwrap_or_else(|| normalize_type(&cg.result));
+            if !unify_type(&result, ty, &cg.tparams, &mut subst) {
                 continue;
             }
             let mut args = Vec::with_capacity(cg.needs.len());
@@ -5494,10 +5787,16 @@ impl Compiler {
                     .or_else(|| self.conditional_instance(&want, line, depth + 1))?;
                 args.push(arg);
             }
-            return Some(Expr::New {
-                name: cg.name.clone(),
-                args,
-                line,
+            let name = cg.name.clone();
+            return Some(match name.split_once('.') {
+                Some((owner, m)) if cg.is_def => Expr::Method {
+                    recv: Box::new(Expr::Var(owner.to_string())),
+                    name: m.to_string(),
+                    args,
+                    line,
+                },
+                _ if cg.is_def => Expr::Call { name, args, line },
+                _ => Expr::New { name, args, line },
             });
         }
         None
@@ -5596,6 +5895,9 @@ impl Compiler {
         if let Some(cls) = self.class_of(e) {
             return Some(cls);
         }
+        if let Some(t) = self.typed_call_result(e) {
+            return Some(t);
+        }
         if let Expr::Var(n) = e {
             if let Some(t) = self.widths.get(n).and_then(|w| w.ty.clone()) {
                 return Some(t);
@@ -5625,6 +5927,19 @@ impl Compiler {
             }
             if name == "Option" && args.len() == 1 && self.is_library_name(name) {
                 return Some(format!("Option[{}]", self.static_type_name(&args[0])?));
+            }
+        }
+        // `Map("a" -> 1)` is a `Map[String, Int]`.
+        if let Expr::Collection { ctor, elems, targs } = e {
+            if ctor == "Map" && targs.is_empty() && !elems.is_empty() {
+                let mut entries = elems.iter().map(|x| match x {
+                    Expr::Tuple(kv) if kv.len() == 2 => self.static_type_name(x),
+                    _ => None,
+                });
+                let first = entries.next()??;
+                let same = entries.all(|t| t.as_ref() == Some(&first));
+                let kv = first.trim_matches(['(', ')']);
+                return same.then(|| format!("Map[{kv}]"));
             }
         }
         // A sequence literal of nameable elements: `List(1, 2)` is a `List[Int]`,
@@ -5879,10 +6194,97 @@ impl Compiler {
             let found = self
                 .resolve_implicit(&ty, 0)
                 .ok()
-                .or_else(|| library_instance(&ty));
+                .or_else(|| library_instance(&ty))
+                .or_else(|| self.sole_instance(&ty));
             out.push(found?);
         }
         Some(out)
+    }
+
+    /// The signature key of the `def` that `call` — a call or bare name written
+    /// with type arguments — invokes, and the call spelled out: `Monoid[A]` is
+    /// the companion's `Monoid.apply`.
+    fn typed_callee(&self, call: &Expr, line: u32) -> Option<(String, Expr)> {
+        let member = |recv: &Expr, name: &str, args: &[Expr]| {
+            let key = self.member_call_key(recv, name, false)?;
+            let (recv, name) = (Box::new(recv.clone()), name.to_string());
+            let args = args.to_vec();
+            Some((
+                key,
+                Expr::Method {
+                    recv,
+                    name,
+                    args,
+                    line,
+                },
+            ))
+        };
+        Some(match call {
+            Expr::Call { name, .. } if self.func_sig.contains_key(name) => {
+                (name.clone(), call.clone())
+            }
+            Expr::Var(name) if self.func_sig.contains_key(name) => {
+                let (name, args) = (name.clone(), Vec::new());
+                (name.clone(), Expr::Call { name, args, line })
+            }
+            Expr::Call { name, args, .. } => member(&Expr::Var(name.clone()), "apply", args)?,
+            Expr::Var(_) => member(call, "apply", &[])?,
+            Expr::Method {
+                recv, name, args, ..
+            } => member(recv, name, args)?,
+            _ => return None,
+        })
+    }
+
+    /// The callee's type parameters bound to the type arguments written.
+    fn written_type_args(&self, key: &str, targs: &str) -> Option<Vec<(String, String)>> {
+        let targs = split_type_args(targs).into_iter().map(str::to_string);
+        Some(
+            self.func_type_params
+                .get(key)?
+                .iter()
+                .cloned()
+                .zip(targs)
+                .collect(),
+        )
+    }
+
+    /// The declared result type of a call written with type arguments.
+    fn typed_call_result(&self, e: &Expr) -> Option<String> {
+        let Expr::Call { name, args, line } = e else {
+            return None;
+        };
+        let [call, Expr::Str(targs)] = args.as_slice() else {
+            return None;
+        };
+        if name != crate::parser::TYPE_APPLY {
+            return None;
+        }
+        let (key, _) = self.typed_callee(call, *line)?;
+        let subst = self.written_type_args(&key, targs)?;
+        Some(substitute_type(self.func_ret_ty.get(&key)?, &subst))
+    }
+
+    /// `call` with its implicit clause filled by the instances its written type
+    /// arguments select: `Monoid[Int]` is `Monoid.apply(intMonoid)`. `None`
+    /// when the callee declares no such clause, or an instance is not found.
+    fn instance_call(&self, call: &Expr, targs: &str, line: u32) -> Option<Expr> {
+        let (key, mut call) = self.typed_callee(call, line)?;
+        let (Expr::Call { args, .. } | Expr::Method { args, .. }) = &mut call else {
+            return None;
+        };
+        let (params, sig, captured) = self.func_sig.get(&key)?;
+        let first = sig.iter().position(|p| p.implicit_clause)?;
+        if args.len() != first {
+            return None;
+        }
+        let subst = self.written_type_args(&key, targs)?;
+        for p in &sig[first..params.len() - captured] {
+            let ty = substitute_type(p.ty.as_deref()?, &subst);
+            let found = self.resolve_implicit(&ty, line).ok();
+            args.push(found.or_else(|| library_instance(&ty))?);
+        }
+        Some(call)
     }
 
     /// The call's arguments in parameter order, and which visible positions
@@ -6934,9 +7336,12 @@ impl Compiler {
             };
             // A binding's recorded class keeps whatever the annotation said, type
             // arguments included, and the method table is keyed by the bare name.
-            *self
-                .member_arity
-                .get(&method_sub_name(&base_type(&owner), name))?
+            // The class that declares it may be a supertype.
+            let owner = base_type(&owner);
+            let supers = self.classes.get(&owner).map(|m| m.supers.as_slice());
+            std::iter::once(&owner)
+                .chain(supers.unwrap_or_default())
+                .find_map(|o| self.member_arity.get(&method_sub_name(o, name)).copied())?
         };
         if arity == 0 {
             return None;
@@ -7023,10 +7428,11 @@ impl Compiler {
             Expr::Method {
                 recv: r, name: m, ..
             } => self.member_call_key(r, m, false)?,
+            Expr::Call { name, .. } => self.sibling_key(name)?,
             _ => return None,
         };
         let (params, sig, captured) = self.func_sig.get(&key)?;
-        if *captured != 0 || sig.iter().any(|p| p.vararg || p.by_name) {
+        if *captured != 0 || sig.iter().any(|p| p.vararg) {
             return None;
         }
         let explicit: Vec<usize> = (0..params.len())
@@ -7073,12 +7479,28 @@ impl Compiler {
                 args: merged,
                 line,
             },
-            _ => Expr::Call {
-                name: key,
+            Expr::Call { name, .. } => Expr::Call {
+                name: name.clone(),
                 args: merged,
                 line,
             },
+            _ => return None,
         })
+    }
+
+    /// The `Owner$m` signature key a bare `m(…)` names inside the class or
+    /// object whose member is being compiled.
+    fn sibling_key(&self, name: &str) -> Option<String> {
+        let owner = match (&self.current_class, &self.current_object) {
+            (Some((c, _)), _) => c,
+            (None, Some(o)) => o,
+            _ => return None,
+        };
+        let supers = self.classes.get(owner).map(|m| m.supers.as_slice());
+        std::iter::once(owner)
+            .chain(supers.unwrap_or_default())
+            .map(|o| method_sub_name(o, name))
+            .find(|k| self.func_sig.contains_key(k))
     }
 
     fn uncurry(&self, recv: &Expr, name: &str, args: &[Expr], line: u32) -> Option<Expr> {
@@ -7103,7 +7525,9 @@ impl Compiler {
         let Some((callee, first)) = base_call(recv) else {
             return self.uncurry_with_defaults(recv, args, line);
         };
-        let arity = *self.func_arity.get(callee)?;
+        let Some(&arity) = self.func_arity.get(callee) else {
+            return self.uncurry_with_defaults(recv, args, line);
+        };
         if first.len() >= arity || first.len() + args.len() != arity {
             return self.uncurry_with_defaults(recv, args, line);
         }
@@ -7744,6 +8168,10 @@ impl Compiler {
                 self.b.patch_jump(jf, next);
                 continue;
             }
+            // The clause this class's method leaves to the compiler, when the
+            // receiver's type was not known to supply it before dispatch.
+            let filled = self.fill_member_args(owner, name, args, line);
+            let args = filled.as_deref().unwrap_or(args);
             for a in args {
                 self.expr(a)?;
             }
@@ -7756,8 +8184,16 @@ impl Compiler {
         }
         // Fallback: universal dispatcher on the stored receiver.
         self.emit_load(t);
+        let spread = Self::bulk_spread(name, args);
+        let (name, args) = match &spread {
+            Some((bulk, args)) => (*bulk, args.as_slice()),
+            None => (name, args),
+        };
         for a in args {
-            self.expr(a)?;
+            match spread_operand(std::slice::from_ref(a)) {
+                Some(seq) => self.expr(&seq)?,
+                None => self.expr(a)?,
+            }
         }
         let nc = self.b.add_constant(Value::str(self.dispatch_name(name)));
         self.b.emit(Op::LoadConst(nc), line);
@@ -7770,6 +8206,110 @@ impl Compiler {
             self.b.patch_jump(je, end);
         }
         Ok(())
+    }
+
+    /// `2.0 * v` where `v` is an instance of the program's class, which no
+    /// `Double.*` accepts: the operator is found on an enrichment of the left
+    /// operand — an extension taking that class — or on what an implicit
+    /// conversion makes of it.
+    fn enriched_operand(&self, op: BinOp, lhs: &Expr, rhs: &Expr) -> Option<Expr> {
+        let sym = user_operator_name(op);
+        if sym.is_empty() || self.extensions.is_empty() && self.conversions.is_empty() {
+            return None;
+        }
+        let class = self.class_of(rhs)?;
+        let from = self.static_type_name(lhs)?;
+        if self.classes.contains_key(&from) {
+            return None;
+        }
+        let widens = |to: &str| to == "Double" && matches!(from.as_str(), "Int" | "Long" | "Float");
+        let takes_class = |f: &str| {
+            let second = self.func_sig.get(f).and_then(|(_, sig, _)| sig.get(1));
+            second.and_then(|p| p.ty.as_deref()).map(base_type) == Some(class.clone())
+        };
+        let extension = self.extensions.iter().find(|(recv, name, f)| {
+            let recv = base_type(recv);
+            name == sym && (recv == from || widens(&recv)) && takes_class(f)
+        });
+        if let Some((_, _, f)) = extension {
+            return Some(Expr::Call {
+                name: f.clone(),
+                args: vec![lhs.clone(), rhs.clone()],
+                line: 0,
+            });
+        }
+        let to = &self.conversions.iter().find(|c| {
+            base_type(&c.from) == from && self.class_defines_method(&base_type(&c.to), sym)
+        })?;
+        Some(Expr::Method {
+            recv: Box::new(self.converted(lhs, Some(&to.to))?),
+            name: sym.to_string(),
+            args: vec![rhs.clone()],
+            line: 0,
+        })
+    }
+
+    /// `a && b`, `a || b` or `a :: b` where a class of the program declares the
+    /// operator: the receiver (`b` for `::`) is evaluated once and its class
+    /// decides, at run time, between that method and the standard meaning.
+    fn user_short_circuit(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr) -> Result<bool, String> {
+        let sym = match op {
+            BinOp::And => "&&",
+            BinOp::Or => "||",
+            BinOp::Cons => "::",
+            _ => return Ok(false),
+        };
+        let done = |e: &Expr| matches!(e, Expr::Var(n) if n.starts_with(" uop_"));
+        let Some(classes) = self.method_index.get(sym).cloned() else {
+            return Ok(false);
+        };
+        if done(lhs) || done(rhs) {
+            return Ok(false);
+        }
+        self.obj_counter += 1;
+        let bind = |c: &mut Self, side: &str, e: &Expr| -> Result<Expr, String> {
+            let name = format!(" uop_{side}{}", c.obj_counter);
+            c.expr(e)?;
+            let place = c.declare_place(&name);
+            c.emit_store(place);
+            Ok(Expr::Var(name))
+        };
+        let first = bind(self, "l", lhs)?;
+        let (recv, arg) = if op == BinOp::Cons {
+            (bind(self, "r", rhs)?, first.clone())
+        } else {
+            (first.clone(), rhs.clone())
+        };
+        let mut end_jumps = Vec::new();
+        for (tag, owner) in &classes {
+            self.expr(&recv)?;
+            self.b.emit(Op::CallBuiltin(crate::host::OBJ_CLASS, 1), 0);
+            let tag = self.b.add_constant(Value::str(tag.clone()));
+            self.b.emit(Op::LoadConst(tag), 0);
+            self.b.emit(Op::NumEq, 0);
+            let next = self.b.emit(Op::JumpIfFalse(0), 0);
+            self.expr(&recv)?;
+            let arg = std::slice::from_ref(&arg);
+            let filled = self.fill_member_args(owner, sym, arg, 0);
+            for a in filled.as_deref().unwrap_or(arg) {
+                self.expr(a)?;
+            }
+            let sub = self.sub_name(owner, sym, 1)?;
+            let sub = self.b.add_name(&sub);
+            self.b.emit(Op::Call(sub, 2), 0);
+            end_jumps.push(self.b.emit(Op::Jump(0), 0));
+            self.b.patch_jump(next, self.b.current_pos());
+        }
+        if op == BinOp::Cons {
+            self.binary(op, &first, &recv)?;
+        } else {
+            self.binary(op, &first, rhs)?;
+        }
+        let end = self.b.current_pos();
+        for jump in end_jumps {
+            self.b.patch_jump(jump, end);
+        }
+        Ok(true)
     }
 
     /// `a + b` where `a` may be an instance of a class that declares the
@@ -7808,7 +8348,15 @@ impl Compiler {
         self.expr(lhs)?;
         let t = self.declare_place(&tn);
         self.emit_store(t);
-        self.expr(rhs)?;
+        // An operand of another type reaches the operator's declared parameter
+        // through an implicit conversion, as any argument does.
+        let param = self.class_of(lhs).and_then(|class| {
+            let owner = self.method_owner(&class, sym)?;
+            let (_, sig, _) = self.func_sig.get(&method_sub_name(&owner, sym))?;
+            sig.first()?.ty.clone()
+        });
+        let converted = self.converted(rhs, param.as_deref());
+        self.expr(converted.as_ref().unwrap_or(rhs))?;
         let u = self.declare_place(&un);
         self.emit_store(u);
         self.emit_load(t);
@@ -8319,6 +8867,8 @@ impl Compiler {
             }
         }
         self.emit_f32_params(&m.sig, 1);
+        let saved_clauses = self.enter_member_clauses(m);
+        self.push_ctor_implicits(cd);
         let saved_class = self.current_class.take();
         // The field set is the *flattened* one, so a method inherited into a
         // subclass and a trait method alike see every field the instance holds.
@@ -8341,12 +8891,44 @@ impl Compiler {
         self.pop_unwind_to(self.b.current_pos());
         self.emit_return_unit(0);
         self.current_class = saved_class;
+        self.leave_member_clauses(saved_clauses);
 
         self.scope = None;
         self.vals = saved_vals;
         self.lazies = saved_lazies;
         self.widths = saved_widths;
         Ok(())
+    }
+
+    /// Put a member `def`'s by-name parameters (each a thunk every read forces)
+    /// and its implicit clause in scope for its body, answering what
+    /// [`Self::leave_member_clauses`] restores.
+    fn enter_member_clauses(&mut self, m: &Func) -> MemberClauses {
+        let thunks = m.params.iter().zip(&m.sig).filter(|(_, s)| s.by_name);
+        let by_name = thunks.map(|(p, _)| p.clone()).collect();
+        let saved = MemberClauses {
+            by_name: std::mem::replace(&mut self.by_name, by_name),
+            implicits: self.implicits.clone(),
+            floor: self.implicit_floor,
+        };
+        self.implicit_floor = self.implicits.len();
+        self.push_implicit_params(&m.params, &m.sig, m.captured);
+        saved
+    }
+
+    /// The constructor's implicit parameters are givens throughout the class.
+    fn push_ctor_implicits(&mut self, cd: &ClassDecl) {
+        if let Some(clause) = self.ctor_implicits.get(&cd.name) {
+            let given = cd.params.iter().zip(&clause.param_tys).skip(clause.first);
+            let given = given.filter_map(|(p, ty)| Some((p.clone(), ty.clone()?)));
+            self.implicits.extend(given);
+        }
+    }
+
+    fn leave_member_clauses(&mut self, saved: MemberClauses) {
+        self.by_name = saved.by_name;
+        self.implicits = saved.implicits;
+        self.implicit_floor = saved.floor;
     }
 
     /// Emit an object method as the `Name$method` subroutine (no `this`); the
@@ -8383,6 +8965,7 @@ impl Compiler {
             self.b.emit(Op::SetSlot(i as u16), 0);
         }
         self.emit_f32_params(&m.sig, 0);
+        let saved_clauses = self.enter_member_clauses(m);
         let saved_obj = self.current_object.take();
         let saved_ret = std::mem::replace(&mut self.ret_conv, declared_conv(m.ret_ty.as_deref()));
         self.current_object = Some(od.name.clone());
@@ -8392,6 +8975,7 @@ impl Compiler {
         self.pop_unwind_to(self.b.current_pos());
         self.emit_return_unit(0);
         self.current_object = saved_obj;
+        self.leave_member_clauses(saved_clauses);
 
         self.scope = None;
         self.vals = saved_vals;
@@ -8476,6 +9060,12 @@ impl Compiler {
                     line,
                     crate::host::MEMBER_SOFT,
                 );
+            }
+        }
+        if name == crate::parser::TYPE_APPLY {
+            if let [call, Expr::Str(targs)] = args {
+                let filled = self.instance_call(call, targs, line);
+                return self.expr(filled.as_ref().unwrap_or(call));
             }
         }
         // `(e, "T")` — `e`, its type known only to the type naming.
@@ -8827,6 +9417,13 @@ impl Compiler {
                 .is_some_and(|s| s.slots.contains_key(name))
             || self.global_binds.contains(name);
         if is_bound {
+            // `m(i, j)` on an instance is its class's own `apply`.
+            let callee = Expr::Var(name.to_string());
+            if let Some(class) = self.class_of(&callee) {
+                if self.class_defines_method(&class, "apply") {
+                    return self.method(&callee, "apply", args, line);
+                }
+            }
             let place = self.resolve_place(name);
             self.emit_load(place);
             // A `lazy val` holding a function (`lazy val g: Int => Int = …`)
@@ -9355,6 +9952,9 @@ impl Compiler {
     /// lets a field or method access on a value be typed: `val b = new Box(…)`
     /// records `Box`, so `b.n` can read `Box`'s declared field width.
     fn class_of(&self, e: &Expr) -> Option<String> {
+        if let Some(t) = self.typed_call_result(e) {
+            return Some(base_type(&t)).filter(|t| self.classes.contains_key(t));
+        }
         match e {
             Expr::New { name, .. } => self.classes.contains_key(name).then(|| name.clone()),
             // A `case class` is also constructed through its companion `apply`,
@@ -9368,6 +9968,17 @@ impl Compiler {
             Expr::Method {
                 recv, name, args, ..
             } => self.member_class(recv, name, args),
+            Expr::Binary { op, lhs, rhs } => {
+                let name = user_operator_name(*op);
+                let member = self.member_class(lhs, name, std::slice::from_ref(rhs));
+                member.or_else(|| match self.enriched_operand(*op, lhs, rhs)? {
+                    Expr::Call { name, .. } => {
+                        let result = base_type(self.func_ret_ty.get(&name)?);
+                        self.classes.contains_key(&result).then_some(result)
+                    }
+                    call => self.class_of(&call),
+                })
+            }
             _ => None,
         }
     }
@@ -9379,6 +9990,15 @@ impl Compiler {
             Expr::Var(o) => self.objects.get(o),
             _ => None,
         };
+        if let Expr::Var(o) = recv {
+            let object = self.companions.get(o).unwrap_or(o);
+            let key = method_sub_name(object, name);
+            if let Some(t) = self.func_ret_ty.get(&key).map(|t| base_type(t)) {
+                if self.objects.contains_key(object) && self.classes.contains_key(&t) {
+                    return Some(t);
+                }
+            }
+        }
         let owner = match singleton {
             Some(o) => o.supers.iter().find(|s| self.classes.contains_key(*s))?,
             None => &self.class_of(recv)?,
@@ -10214,6 +10834,9 @@ impl Compiler {
                 return Ok(());
             }
         }
+        if self.user_short_circuit(op, lhs, rhs)? {
+            return Ok(());
+        }
         // `&&` / `||` short-circuit: keep the deciding operand as the result.
         match op {
             BinOp::And => {
@@ -10235,6 +10858,9 @@ impl Compiler {
                 return Ok(());
             }
             _ => {}
+        }
+        if let Some(e) = self.enriched_operand(op, lhs, rhs) {
+            return self.expr(&e);
         }
         if self.user_operator(op, lhs, rhs)? {
             return Ok(());
@@ -10955,7 +11581,9 @@ fn stmts_have_return(stmts: &[Stmt]) -> bool {
 fn body_has_mutable(stmts: &[Stmt]) -> bool {
     body_any(stmts, &|e| match e {
         Expr::Collection { ctor, .. } => mutable_buffer_literal(ctor),
-        Expr::Method { recv, name, .. } => mutable_module(recv) && mutable_ctor(name).is_some(),
+        Expr::Method { recv, name, .. } => {
+            name == "newBuilder" || mutable_module(recv) && mutable_ctor(name).is_some()
+        }
         _ => false,
     })
 }
@@ -10987,6 +11615,10 @@ fn spread_operand(args: &[Expr]) -> Option<Expr> {
         _ => None,
     }
 }
+
+/// Marks the sequence or thunk a member call passes for a repeated or by-name
+/// parameter, so the call is not packed a second time when it is lowered again.
+const PACKED: &str = "$packed";
 
 /// Whether a collection-literal constructor names a mutable collection.
 fn mutable_buffer_literal(ctor: &str) -> bool {
@@ -11192,6 +11824,19 @@ fn companion_factory(owner: &str, name: &str, args: &[Expr], line: u32) -> Optio
         } else {
             m(empty, "apply", args.to_vec())
         });
+    }
+    if name == "newBuilder" && args.is_empty() {
+        let of = matches!(
+            owner,
+            "List" | "Seq" | "Vector" | "IndexedSeq" | "Set" | "Map" | "Array"
+        );
+        let list = |ctor: &str, elems| Expr::Collection {
+            targs: Vec::new(),
+            ctor: ctor.to_string(),
+            elems,
+        };
+        let none = list(crate::parser::SPREAD, vec![list("List", Vec::new())]);
+        return of.then(|| list(&format!("{owner}.newBuilder"), vec![none]));
     }
     let conv = factory_conversion(owner)?;
     let rebuild = |e: Expr| m(e, conv, Vec::new());
@@ -11923,6 +12568,15 @@ fn type_arg_of(ty: &str) -> Option<String> {
         return None;
     }
     Some(inner.to_string())
+}
+
+/// The class whose instance an unannotated `def`'s body ends by constructing
+/// (`def +(o: V) = V(x + o.x)`).
+fn built_class(body: &[Stmt]) -> Option<String> {
+    match &body.last()?.kind {
+        StmtKind::Expr(Expr::New { name, .. } | Expr::Call { name, .. }) => Some(name.clone()),
+        _ => None,
+    }
 }
 
 fn base_type(ty: &str) -> String {
@@ -13669,8 +14323,10 @@ fn unify_type(pattern: &str, ty: &str, vars: &[String], subst: &mut Vec<(String,
         }
     };
     let ((ph, pa), (th, ta)) = (split(p), split(t));
-    ph == th
-        && pa.len() == ta.len()
+    // `F[A]` against `List[Int]` binds the constructor: `F` is `List`.
+    let head = pa.is_empty() == ta.is_empty()
+        && (ph == th || (!pa.is_empty() && unify_type(&ph, &th, vars, subst)));
+    head && pa.len() == ta.len()
         && pa
             .iter()
             .zip(&ta)

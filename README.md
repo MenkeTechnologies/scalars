@@ -379,7 +379,8 @@ Implemented and checked against the reference `scala`:
   `+:=`, `|=`, `&=`, `^=`, `&~=`, `<<=`, `>>=`, `>>>=` — expand to
   `x = x.op(e)` on a `var` or a `var` field (so `xs ::= 0` prepends), and
   `xs ++= ys` / `xs --= ys` on a `var` call the member when the value is a
-  growable collection and otherwise rebind it to `xs ++ ys`.
+  growable collection and otherwise rebind it to `xs ++ ys`. An assignment
+  operator a class or object declares itself (`def +=`, `def :=`) is called.
 - **User-defined methods** — helper `def f(a: T, b: U): R = body` alongside
   `main` (or in an `App` body) compile to fusevm's native `Op::Call` frames:
   parameters bind to per-call frame slots, so recursion and mutual recursion are
@@ -448,7 +449,8 @@ Implemented and checked against the reference `scala`:
   `Int`-vs-`Double` division dispatch (integer `/ 0`
   throws `ArithmeticException`, floating `/ 0.0` is `Infinity`); `if`/`else` in
   value position (`val r = if (c) a else b`, including block branches). Every
-  operator is a method, so the dotted spelling works too (`n.+(1)`, `"a".*(3)`).
+  operator is a method, so the dotted spelling works too (`n.+(1)`, `"a".*(3)`),
+  and a program may declare any other (`def |>`, `def <*>`, `def ~>`).
   `String ++` concatenates another `String` or a collection of `Char`s and
   widens to a `Vector` for any other element type.
 - **Exceptions** — `try { … } catch { case e: T [if guard] => … } finally { … }`

@@ -1240,7 +1240,10 @@ reported as parse/compile errors, never silently mis-run.
   bare `intM` in the caller and arrive as `null`. An `implicit val ord:
   Ordering[C]` in `C`'s companion is `C`'s default ordering for `sorted`,
   `max` and `min`, and the companion is initialized up front so the sorts see
-  it. Resolution is by declared type text, so an implicit in an UNRELATED
+  it. An `implicit def` there with an implicit clause (`implicit def optM[A](implicit
+  m: Monoid[A]): Monoid[Option[A]]`) builds instances as a conditional given
+  does, one with a value parameter is a conversion, and `Monoid[A]` calls the
+  companion's `apply` with the instance `A` selects. Resolution is by declared type text, so an implicit in an UNRELATED
   object is found too, where Scala would not look there.
 - **Methods take what a `def` takes: defaults, named arguments and `using`
   clauses.** `o.f(1)`, `k.g(b = 2, a = 4)`, `k.n()` and an unqualified call
@@ -1253,7 +1256,10 @@ reported as parse/compile errors, never silently mis-run.
   a default that reads an earlier clause's parameter (`def f(a: Int)(b: Int =
   a * 3)`) or a member of the method's owner (`def h(x: Int = base)`) sees the
   callee's parameter or `this.base` rather than a caller binding of the same
-  name.
+  name. A member's by-name and repeated parameters work as a `def`'s do, and a
+  receiver whose class is known only at run time still gets its implicit clause
+  and its constant defaults, per class. A class constructor's implicit clause or
+  context bound is supplied at `new` and is a given in the class's members.
 - **SAM conversion.** A function literal where a user trait with exactly one
   abstract method is expected (`val s: Show[Int] = x => …`, a lambda passed
   to a `Show[Int]` parameter or stored in a `List[Show[Int]]`) answers that
@@ -1460,11 +1466,15 @@ reported as parse/compile errors, never silently mis-run.
   that differ only by `Int` vs `Long` (one representation here), or a static
   type narrower than the value's class — `val a: Animal = new Dog; f(a)` picks
   the `f(Dog)` overload here and `f(Animal)` in Scala.
-- **Symbolic operators beyond the wired set.** `/:` and `:\`. A user class's
-  own symbolic methods (`def +(o: V)`, `def <(o: V)`, `def unary_-`) are
-  supported: the infix use dispatches on the left operand's runtime class, so
-  `a + b` calls `V$+` for a `V` and stays plain arithmetic for a number, and
-  `p += q` expands to `p = p + q` as SLS 6.12.4 specifies.
+- **Library symbolic operators beyond the wired set.** `/:` and `:\`, and an
+  infix type or extractor pattern spelled with one (`case a ~ b`). A program's
+  own operators are not limited: a run of operator characters is one name (SLS
+  1.1), so `def |>`, `def <*>`, `def ~>`, `def :=`, `def &&` and `def ::` are
+  declared and used infix with the precedence their first character gives and
+  the associativity their last one does. The infix use dispatches on the
+  receiver's runtime class, so `a + b` calls `V$+` for a `V` and stays plain
+  arithmetic for a number. `p += q` calls a `+=` the class declares and
+  otherwise expands to `p = p + q`, as SLS 6.12.4 specifies.
 - **A companion `apply` overloaded by parameter TYPE on a `case class`.**
   `case class Pt(x: Int); object Pt { def apply(s: String) = … }`: `Pt("41")`
   has the constructor's arity, so it constructs, where Scala resolves the
@@ -1515,11 +1525,13 @@ reported as parse/compile errors, never silently mis-run.
   candidate is selected: `Sh[Int]` finds `given Sh[Int]` by comparing type
   names, with a call site's type parameters substituted first.
 
-  Substitution is driven by a value parameter declared to BE the type
-  parameter, so `def show[A](x: A)(using Sh[A])` called `show(1)` binds
-  `A = Int`. Inference through a CONSTRUCTED type (`xs: List[A]`) or from a
-  return position is not attempted: that needs a real type system, and a guess
-  there resolves to the wrong given rather than reporting that it could not. An
+  Substitution is driven by the value parameters whose declared type mentions
+  the type parameter — `x: A`, `xs: List[A]`, `fa: F[A]` — and by type arguments
+  written at the call (`get[Int]("port")`). Inference from a return position is
+  not attempted: that needs a real type system, and a guess there resolves to the
+  wrong given rather than reporting that it could not. Where the type stays
+  unknown because it is a type parameter in scope at the call, the type class's
+  only instance is used when the program has exactly one. An
   implicit that cannot be resolved stays an ordinary arity error, and an
   AMBIGUOUS one is an error, as in Scala.
 
@@ -1548,8 +1560,9 @@ reported as parse/compile errors, never silently mis-run.
   the receiver's type. An `opaque type`/`type` alias declared in an `object`
   body is in force for the object's members and its importers.
 
-  What follows from text-matching: no subtyping (a `given Animal` does not
-  satisfy a `using Dog`, nor the reverse), no variance, no implicit priority
+  What follows from text-matching: subtyping only between type classes that
+  pass their argument on (a `Monoid[Int]` answers a `using Semigroup[Int]`; a
+  `given Dog` does not answer a `using Animal`), no variance, no implicit priority
   ordering beyond "exactly one candidate or it is ambiguous", and no
   companion-object search — a given must be in the program's own scope.
 
