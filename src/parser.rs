@@ -87,6 +87,9 @@ pub fn parse(src: &str) -> Result<Program, String> {
     let mut prog = p.program()?;
     // Block-local `def`s are still statements at this point; scope, uniquely
     // rename, and lambda-lift them into the flat namespace the compiler wants.
+    // Types nested in a definition are closed over it first, so what they
+    // capture is renamed and threaded like any other read.
+    crate::scoping::close_types(&mut prog)?;
     crate::resolve::resolve(&mut prog)?;
     Ok(prog)
 }
@@ -150,12 +153,24 @@ struct Parser {
     /// for these does `o.m()(5)` supply one call's two clauses; for any other
     /// method an empty clause ends the call and `(5)` applies its result.
     empty_first_clause: HashSet<String>,
+    /// See [`scan_def_clauses`].
+    def_clauses: HashMap<String, HashSet<usize>>,
+    /// The types declared since the innermost enclosing body opened, awaiting
+    /// the body that owns them (see [`Program::member_types`]).
+    declared: Vec<String>,
+    /// See the same-named fields of [`Program`].
+    member_types: HashMap<String, Vec<String>>,
+    local_types: HashSet<String>,
+    self_aliases: HashMap<String, String>,
+    self_types: HashMap<String, Vec<String>>,
+    func_owners: HashMap<String, Vec<String>>,
 }
 
 impl Parser {
     fn new(toks: Vec<Token>) -> Self {
         let enums = scan_enums(&toks);
         let empty_first_clause = scan_empty_first_clause(&toks);
+        let def_clauses = scan_def_clauses(&toks);
         Parser {
             toks,
             pos: 0,
@@ -179,6 +194,13 @@ impl Parser {
             enums,
             type_aliases: HashMap::new(),
             empty_first_clause,
+            def_clauses,
+            declared: Vec::new(),
+            member_types: HashMap::new(),
+            local_types: HashSet::new(),
+            self_aliases: HashMap::new(),
+            self_types: HashMap::new(),
+            func_owners: HashMap::new(),
         }
     }
 }
@@ -234,6 +256,75 @@ fn scan_enums(toks: &[Token]) -> HashMap<String, Vec<String>> {
         i = j;
     }
     enums
+}
+
+/// How many value-parameter clauses each `def` name of a token stream declares,
+/// as every count seen for it (`def f(a: Int)(b: Int)` is 2).
+fn scan_def_clauses(toks: &[Token]) -> HashMap<String, HashSet<usize>> {
+    let kind = |i: usize| toks.get(i).map(|t| &t.kind);
+    let mut out: HashMap<String, HashSet<usize>> = HashMap::new();
+    for i in 0..toks.len() {
+        let (Some(Tok::Def), Some(Tok::Ident(name))) = (kind(i), kind(i + 1)) else {
+            continue;
+        };
+        let (mut j, mut depth, mut clauses) = (i + 2, 0usize, 0usize);
+        loop {
+            match kind(j) {
+                Some(open @ (Tok::LParen | Tok::LBracket)) => {
+                    clauses += usize::from(depth == 0 && *open == Tok::LParen);
+                    depth += 1;
+                }
+                Some(Tok::RParen | Tok::RBracket) => depth = depth.saturating_sub(1),
+                Some(_) if depth > 0 => {}
+                _ => break,
+            }
+            j += 1;
+        }
+        out.entry(name.clone()).or_default().insert(clauses);
+    }
+    out
+}
+
+/// How many argument clauses the library member `name` takes, for the members
+/// whose result a program commonly applies in place (`xs.map(f)(0)`,
+/// `m.groupBy(k)("a")`). A member with an implicit clause a program may write
+/// out (`sortBy(f)(ord)`) is not listed.
+fn library_clauses(name: &str) -> Option<usize> {
+    Some(match name {
+        "map" | "flatMap" | "filter" | "filterNot" | "withFilter" | "collect" | "take" | "drop"
+        | "takeRight" | "dropRight" | "takeWhile" | "dropWhile" | "zip" | "zipAll" | "sortWith"
+        | "updated" | "patch" | "slice" | "padTo" | "diff" | "intersect" | "appended"
+        | "prepended" | "appendedAll" | "prependedAll" | "concat" | "groupBy" | "distinctBy"
+        | "tapEach" | "split" | "substring" | "reduce" | "reduceLeft" | "reduceRight"
+        | "getOrElse" | "getOrElseUpdate" | "andThen" | "compose" | "orElse" => 1,
+        "foldLeft" | "foldRight" | "fold" | "scanLeft" | "scanRight" | "scan" | "groupMap"
+        | "fill" | "tabulate" => 2,
+        "groupMapReduce" => 3,
+        _ => return None,
+    })
+}
+
+/// The parameter count of the parenthesized function type `ty`, spelled without
+/// spaces: `(Int=>Int)` is 1 and `((Int,Int)=>Int)` 2.
+fn function_arity(ty: &str) -> usize {
+    let inner = ty.strip_prefix('(').unwrap_or(ty);
+    let Some(params) = inner.strip_prefix('(') else {
+        return 1;
+    };
+    let (mut depth, mut commas) = (0i32, 0usize);
+    for c in params.chars() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' if depth == 0 => break,
+            ')' | ']' => depth -= 1,
+            ',' if depth == 0 => commas += 1,
+            _ => {}
+        }
+    }
+    match params.starts_with(')') {
+        true => 0,
+        false => commas + 1,
+    }
 }
 
 /// The names of the `def`s a token stream declares with an empty first
@@ -553,6 +644,11 @@ impl Parser {
             cond_givens: std::mem::take(&mut self.cond_givens),
             conversions: std::mem::take(&mut self.conversions),
             jvm_prefixes: std::mem::take(&mut self.jvm_prefixes),
+            member_types: std::mem::take(&mut self.member_types),
+            local_types: std::mem::take(&mut self.local_types),
+            self_aliases: std::mem::take(&mut self.self_aliases),
+            self_types: std::mem::take(&mut self.self_types),
+            func_owners: std::mem::take(&mut self.func_owners),
         })
     }
 
@@ -634,9 +730,11 @@ impl Parser {
         let implicits_before = self.implicits.len();
         let depth = self.type_path.len();
         self.type_path.extend(enclosing);
+        let first = self.declared.len();
         let r = self.object_decl_inner(is_case);
         self.type_path.truncate(depth);
         if let Ok(TopObject::Singleton(o)) = &r {
+            self.own_declared(&o.name.clone(), first);
             // An `implicit val` / `given x: T = …` MEMBER of a singleton is a
             // field of that object, not a name in the caller's scope: reached
             // from outside as `Obj.x`. That is how a companion's instance
@@ -681,6 +779,7 @@ impl Parser {
             }));
         }
         self.eat(&Tok::LBrace)?;
+        self.self_type(&name)?;
 
         if app_mode {
             // The whole object body is the program; any `def` inside is hoisted
@@ -878,6 +977,8 @@ impl Parser {
                     ..ParamSig::default()
                 },
             );
+            self.func_owners
+                .insert(hoisted.clone(), self.type_path.clone());
             f.name = hoisted;
             self.funcs.push(f);
         }
@@ -929,6 +1030,7 @@ impl Parser {
             body,
             field_names,
             methods,
+            captures: Vec::new(),
         })
     }
 
@@ -1003,6 +1105,53 @@ impl Parser {
         Some((prelude, func))
     }
 
+    /// Make the types declared since `first` members of the type `owner`.
+    fn own_declared(&mut self, owner: &str, first: usize) {
+        let types = self.declared.split_off(first);
+        if !types.is_empty() {
+            self.member_types
+                .entry(owner.to_string())
+                .or_default()
+                .extend(types);
+        }
+    }
+
+    /// The self-type clause opening a template body, when there is one: `self
+    /// =>`, `this: Animal =>` or `me: Animal with Loud =>`. The type's members
+    /// are in scope in the body; that every instance has them is the reference's
+    /// checker's business. A name other than `this` is an alias for the instance.
+    fn self_type(&mut self, owner: &str) -> Result<(), String> {
+        let start = self.pos;
+        self.skip_seps();
+        if let Tok::Ident(alias) = self.peek().clone() {
+            self.advance();
+            let mut types = Vec::new();
+            if self.is(&Tok::Colon) {
+                loop {
+                    self.advance();
+                    types.push(base_type_name(&self.type_ref_inner(false, true, true)?));
+                    let more = matches!(self.peek(), Tok::Ident(w) if w == "with")
+                        || self.is(&Tok::Op("&".to_string()));
+                    if !more {
+                        break;
+                    }
+                }
+            }
+            if self.is(&Tok::FatArrow) {
+                self.advance();
+                if !types.is_empty() {
+                    self.self_types.insert(owner.to_string(), types);
+                }
+                if alias != "this" && alias != "_" {
+                    self.self_aliases.insert(owner.to_string(), alias);
+                }
+                return Ok(());
+            }
+        }
+        self.pos = start;
+        Ok(())
+    }
+
     /// A class or trait body, when the cursor is on its `{` (empty otherwise):
     /// `def`s become methods, `val`/`var`s fields plus constructor statements,
     /// anything else a constructor side-effect statement. Answers the body,
@@ -1020,8 +1169,10 @@ impl Parser {
         let mut methods = Vec::new();
         let mut lazy_prelude: Vec<Stmt> = Vec::new();
         let mut field_names = params.to_vec();
+        let first = self.declared.len();
         if self.is(&Tok::LBrace) {
             self.advance();
+            self.self_type(name)?;
             self.skip_seps();
             while !self.is(&Tok::RBrace) && !self.is(&Tok::Eof) {
                 let lazy = self.skip_member_modifiers();
@@ -1031,6 +1182,10 @@ impl Parser {
                     self.auxiliary_ctor(name, aux, &mut methods, line)?;
                 } else if self.is(&Tok::Def) {
                     methods.push(self.parse_def()?);
+                } else if self.at_enum_start() {
+                    self.enum_decl()?;
+                } else if self.at_nested_declaration() {
+                    self.nested_declaration()?;
                 } else {
                     let st = self.statement()?;
                     if let Some((pre, f)) = Self::lazy_member(&st, lazy) {
@@ -1063,6 +1218,7 @@ impl Parser {
             }
             self.eat(&Tok::RBrace)?;
         }
+        self.own_declared(name, first);
         lazy_prelude.extend(body);
         self.type_aliases = outer_aliases;
         split_overloads(&mut methods);
@@ -1296,6 +1452,7 @@ impl Parser {
                             body: Vec::new(),
                             field_names,
                             methods: Vec::new(),
+                            captures: Vec::new(),
                         }),
                     ));
                 } else {
@@ -1367,6 +1524,7 @@ impl Parser {
                 first_list: None,
                 body: fields,
                 methods,
+                captures: Vec::new(),
             },
             line,
         )?;
@@ -1466,6 +1624,16 @@ impl Parser {
         self.advance();
         loop {
             self.skip_seps();
+            // `extends (Int => Int)` is `extends Function1[Int, Int]`.
+            if self.is(&Tok::LParen) {
+                let ty = self.type_ref_no_arrow()?;
+                parents.push(format!("Function{}", function_arity(&ty)));
+                if !matches!(self.peek(), Tok::Ident(w) if w == "with") {
+                    break;
+                }
+                self.advance();
+                continue;
+            }
             let p = self.ident()?;
             if self.is(&Tok::LBracket) {
                 self.skip_bracket_group();
@@ -2009,6 +2177,7 @@ impl Parser {
         self.skip_seps();
         while !self.is(&Tok::RBrace) && !self.is(&Tok::Eof) {
             self.skip_annotations();
+            let (first, line) = (self.declared.len(), self.line());
             // A block-local `enum` joins the flat type namespace exactly as a
             // block-local `case class` does.
             if self.at_enum_start() {
@@ -2017,6 +2186,17 @@ impl Parser {
                 self.nested_declaration()?;
             } else {
                 out.push(self.statement()?);
+            }
+            // Leave a mark where each type was declared (see `crate::scoping`).
+            let types = self.declared.split_off(first);
+            if !types.is_empty() {
+                self.local_types.extend(types.iter().cloned());
+                let at = out.len().saturating_sub(1);
+                let mark = Stmt {
+                    line,
+                    kind: StmtKind::TypeDecl(types),
+                };
+                out.insert(at, mark);
             }
             self.skip_seps();
         }
@@ -2117,6 +2297,9 @@ impl Parser {
             ));
         }
         self.note_jvm_prefix(&c.name);
+        if !c.name.starts_with("$anon") {
+            self.declared.push(c.name.clone());
+        }
         self.classes.push(c);
         Ok(())
     }
@@ -2143,6 +2326,7 @@ impl Parser {
             ));
         }
         self.note_jvm_prefix(&o.name);
+        self.declared.push(o.name.clone());
         self.objects.push(o);
         Ok(())
     }
@@ -2615,6 +2799,7 @@ impl Parser {
         if matches!(self.peek(), Tok::Ident(w) if w == "with") {
             self.advance();
             let (body, methods) = self.given_body()?;
+            self.declared.push(name.clone());
             self.objects.push(ObjectDecl {
                 name: name.clone(),
                 is_case: false,
@@ -2804,6 +2989,7 @@ impl Parser {
                 first_list: None,
                 body,
                 methods,
+                captures: Vec::new(),
             },
             line,
         )?;
@@ -2926,6 +3112,8 @@ impl Parser {
                     f.type_params.push(tp.clone());
                 }
             }
+            self.func_owners
+                .insert(hoisted.clone(), self.type_path.clone());
             f.name = hoisted;
             self.funcs.push(f);
             if !braced {
@@ -2962,25 +3150,14 @@ impl Parser {
             return Ok(StmtKind::Destructure { pat, init });
         }
         let name = self.ident()?;
-        // `val a, b = e` — each name gets its OWN evaluation of `e`, in order,
-        // which is exactly `val (a, b) = (e, e)`.
-        if self.is(&Tok::Comma) && !is_lazy {
-            let mut names = vec![name];
-            while self.is(&Tok::Comma) {
-                self.advance();
-                names.push(self.ident()?);
-            }
-            if self.is(&Tok::Colon) {
-                self.advance();
-                self.type_ref()?;
-            }
-            self.eat(&Tok::Assign)?;
-            let init = self.expression()?;
-            return Ok(StmtKind::Destructure {
-                pat: Pattern::Tuple(names.iter().cloned().map(Pattern::Bind).collect()),
-                init: Expr::Tuple(vec![init; names.len()]),
-            });
+        // `val a, b: T = e` — each name gets its OWN evaluation of `e`, in order.
+        // Each further name becomes a declaration of its own.
+        let mut others = Vec::new();
+        while self.is(&Tok::Comma) {
+            self.advance();
+            others.push(self.ident()?);
         }
+        let tail = self.pos;
         let ty = if self.is(&Tok::Colon) {
             self.advance();
             Some(self.type_ref()?)
@@ -2990,13 +3167,20 @@ impl Parser {
         let init = if self.is(&Tok::Assign) {
             self.advance();
             let line = self.line();
-            let e = self.expression()?;
+            let e = match &ty {
+                Some(t) if self.at_default_init() => {
+                    self.advance();
+                    default_value(t)
+                }
+                _ => self.expression()?,
+            };
             // `val n = 3: Long` — the bare ascription form. A `:` cannot start
             // the next statement, so it can only continue this initializer.
             Some(self.ascription_tail(e, line)?)
         } else {
             None
         };
+        self.redeclare(others, is_val, is_lazy, tail);
         Ok(StmtKind::Local {
             is_val,
             is_lazy,
@@ -3004,6 +3188,39 @@ impl Parser {
             name,
             init,
         })
+    }
+
+    /// Queue a declaration for each of `names` ahead of the cursor, repeating
+    /// the `: T = e` that spans the tokens from `tail` to the cursor.
+    fn redeclare(&mut self, names: Vec<String>, is_val: bool, is_lazy: bool, tail: usize) {
+        let (at, line) = (self.pos, self.toks[tail].line);
+        let spec = self.toks[tail..at].to_vec();
+        let mut queued = Vec::new();
+        for name in names {
+            let head = [
+                Some(Tok::Semi),
+                is_lazy.then(|| Tok::Ident("lazy".to_string())),
+                Some(if is_val { Tok::Val } else { Tok::Var }),
+                Some(Tok::Ident(name)),
+            ];
+            queued.extend(head.into_iter().flatten().map(|kind| Token {
+                kind,
+                line,
+                quoted: false,
+            }));
+            queued.extend(spec.iter().cloned());
+        }
+        self.toks.splice(at..at, queued);
+    }
+
+    /// Whether the cursor is on the `_` of `var x: T = _`, the field's default
+    /// value, rather than on a placeholder.
+    fn at_default_init(&self) -> bool {
+        matches!(self.peek(), Tok::Ident(w) if w == "_")
+            && matches!(
+                self.peek_at(1),
+                Tok::Newline | Tok::Semi | Tok::RBrace | Tok::Eof
+            )
     }
 
     /// Whether the token after `val`/`var` starts a PATTERN definition rather
@@ -4332,8 +4549,17 @@ impl Parser {
                 args: Vec::new(),
                 line,
             });
+            // A library member's clauses are counted, unless the program
+            // declares the name with another number of them.
+            let limit = library_clauses(&name).filter(|n| {
+                self.def_clauses
+                    .get(&name)
+                    .map_or(true, |seen| seen.iter().all(|c| c == n))
+            });
+            let mut clauses = 0;
             let mut args = Vec::new();
-            while self.is(&Tok::LParen) {
+            while self.is(&Tok::LParen) && limit != Some(clauses) {
+                clauses += 1;
                 if ordered && matches!(self.peek_at(1), Tok::Ident(w) if w == "using") {
                     break;
                 }
@@ -4346,7 +4572,7 @@ impl Parser {
                     break;
                 }
             }
-            if self.is(&Tok::LBrace) {
+            if self.is(&Tok::LBrace) && limit != Some(clauses) {
                 args.push(self.brace_arg()?);
             }
             // `Using.resource(res)(f)` — the `Using` desugar without the `Try`.
@@ -5171,6 +5397,10 @@ impl Parser {
     fn new_expr(&mut self) -> Result<Expr, String> {
         self.eat(&Tok::New)?;
         let line = self.line();
+        // `new { … }` — an instance of `AnyRef` with members of its own.
+        if self.is(&Tok::LBrace) {
+            return self.anonymous_class(Vec::new(), Vec::new(), line);
+        }
         let mut name = self.ident()?;
         // A package-qualified `new scala.collection.mutable.ListBuffer[Int]`:
         // consume the prefix and keep the type's own name. Only a prefix this
@@ -5197,6 +5427,26 @@ impl Parser {
                     .imports
                     .get(&name)
                     .is_some_and(|p| p.len() == 3 && p[0] == "java" && p[1] == "util"));
+        // `new outer.Inner(…)` — the instance the inner class is built on.
+        let mut outer = None;
+        while self.is(&Tok::Dot) && package.is_empty() && !name.contains('.') {
+            let is_value = name.chars().next().is_some_and(char::is_lowercase);
+            if !is_value || !matches!(self.peek_at(1), Tok::Ident(_)) {
+                break;
+            }
+            self.advance();
+            let next = self.ident()?;
+            let from = std::mem::replace(&mut name, next);
+            outer = Some(match outer {
+                None => Expr::Var(from),
+                Some(path) => Expr::Method {
+                    recv: Box::new(path),
+                    name: from,
+                    args: Vec::new(),
+                    line,
+                },
+            });
+        }
         // `new Outer.Inner(…)` — a type declared inside an `object`/`class`
         // lives in the one flat type namespace, so the qualifier names where it
         // was written and nothing else.
@@ -5224,6 +5474,12 @@ impl Parser {
         } else {
             Vec::new()
         };
+        if let Some(path) = outer {
+            args.push(Expr::NamedArg {
+                name: crate::scoping::OUTER_ARG.to_string(),
+                value: Box::new(path),
+            });
+        }
         if let Some(ty) = elem_ty {
             args.push(Expr::Str(ty));
             return Ok(Expr::Call {
@@ -5267,7 +5523,7 @@ impl Parser {
         }
         let mixes_in = matches!(self.peek(), Tok::Ident(w) if w == "with");
         if mixes_in || self.is(&Tok::LBrace) {
-            return self.anonymous_class(name, args, line);
+            return self.anonymous_class(vec![name], args, line);
         }
         Ok(eta_bare_args(Expr::New { name, args, line }))
     }
@@ -5278,15 +5534,14 @@ impl Parser {
     /// travel as parameters because they are evaluated where the `new` is
     /// written, not in the class.
     ///
-    /// The body sees the program's top-level and entry-object bindings, as any
-    /// class does; a local of an enclosing `def` is not captured.
+    /// What the body reads of the locals around it is captured (see
+    /// [`crate::scoping`]).
     fn anonymous_class(
         &mut self,
-        parent: String,
+        mut parents: Vec<String>,
         args: Vec<Expr>,
         line: u32,
     ) -> Result<Expr, String> {
-        let mut parents = vec![parent];
         while matches!(self.peek(), Tok::Ident(w) if w == "with") {
             self.advance();
             parents.push(self.ident()?);
@@ -5316,6 +5571,7 @@ impl Parser {
             body,
             field_names,
             methods,
+            captures: Vec::new(),
         };
         self.declare_class(decl, line)?;
         Ok(Expr::New { name, args, line })
@@ -6552,6 +6808,19 @@ pub const NUMERIC_INSTANCE: &str = "numeric$";
 /// The synthetic call an expression WIDENED to `Any` is wrapped in, so the
 /// compiler can keep the box of an integer whose static type it knows.
 pub const ANY_WIDEN: &str = "any$widen";
+/// The value `var x: T = _` starts with.
+fn default_value(ty: &str) -> Expr {
+    match ty {
+        "Int" | "Short" | "Byte" => Expr::Int(0),
+        "Long" => Expr::Long(0),
+        "Float" => Expr::Float32(0.0),
+        "Double" => Expr::Float(0.0),
+        "Boolean" => Expr::Bool(false),
+        "Char" => Expr::Char('\0'),
+        _ => Expr::Null,
+    }
+}
+
 /// The synthetic call `(e, "T")` an expression of a statically known type `T`
 /// is wrapped in where nothing else could name it (`List.empty[Int]`). It
 /// evaluates to `e`; only the compiler's type naming reads `T`.

@@ -6684,3 +6684,291 @@ fn a_local_def_rebinding_a_captured_var_with_bulk_assignment_writes_it_back() {
     assert!(ok, "{out}");
     assert_eq!(out, "List(1, 2, 2)\nListBuffer(1, 2)\n");
 }
+
+#[test]
+fn anonymous_classes_capture_the_locals_around_them() {
+    // `new T { … }` in a `def` reads that `def`'s `val`s and shares its `var`s, and inherits what the library derives.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"trait Greeter { def greet(n: String): String; def twice(n: String) = greet(n) + greet(n) }
+object T { def main(args: Array[String]): Unit = {
+  val pre = "Hi "
+  val g = new Greeter { def greet(n: String) = pre + n }
+  println(g.greet("bob")); println(g.twice("x"))
+  var count = 0
+  val c = new Greeter { private var k = 0; def greet(n: String) = { k += 1; count += 1; s"$n$k" } }
+  println(c.twice("a")); println(count)
+  val o = new Ordering[String] { def compare(a: String, b: String) = a.length - b.length }
+  println(List("ccc", "a", "bb").sorted(o))
+  val it = new Iterator[Int] { var i = 0; def hasNext = i < 3; def next() = { i += 1; i } }
+  println(it.map(_ * 2).toList)
+  val r = new Runnable { override def run(): Unit = println("run") }
+  r.run()
+}}"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(
+        out,
+        "Hi bob\nHi xHi x\na1a2\n2\nList(a, bb, ccc)\nList(2, 4, 6)\nrun\n"
+    );
+}
+
+#[test]
+fn an_anonymous_class_reads_the_instance_that_creates_it() {
+    // Constructor parameters, fields, `var`s and private methods of the enclosing class are in scope in a `new T { … }` body.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(r#"trait G { def g(n: String): String }
+class A(p: String) { val pre = "x"; var cnt = 0; private def helper(s: String) = s * 2; def mk: G = new G { def g(n: String) = { cnt += 1; p + pre + helper(n) + cnt } } }
+object T extends App { val a = new A("P"); val g = a.mk; println(g.g("z")); println(g.g("w")); println(a.cnt) }"#);
+    assert!(ok, "{out}");
+    assert_eq!(out, "Pxzz1\nPxww2\n2\n");
+}
+
+#[test]
+fn a_class_nested_in_an_object_reads_the_objects_members() {
+    // A class or case class member of an `object` names the object's `val`s, `var`s and `def`s bare.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"object O { private val k = 7; var hits = 0; def sq(x: Int) = x * x; class C(n: Int) { def go = { hits += 1; sq(n) + k } }; def mk(n: Int) = new C(n); case class D(a: Int) { def twice = sq(a) } }
+object T extends App { println(O.mk(3).go); println(new O.C(4).go); println(O.hits); println(O.D(2).twice) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "16\n23\n2\n4\n");
+}
+
+#[test]
+fn an_inner_class_holds_its_outer_instance() {
+    // `o.mk(5)`, `new o.Inner(7)` and `Outer.this.x` all reach the instance the inner class was built on.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"class Outer(val x: Int) { class Inner(y: Int) { def sum = x + y; def outerX = Outer.this.x }; def mk(y: Int) = new Inner(y) }
+object T extends App { val o = new Outer(10); println(o.mk(5).sum); val i = new o.Inner(7); println(i.sum); println(i.outerX) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "15\n17\n10\n");
+}
+
+#[test]
+fn local_classes_and_objects_capture_the_enclosing_frame() {
+    // A class, case class or stateful object declared in a `def` body closes over its parameters, one instance per call.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"object T { def f(base: Int): Int = { class Acc(var t: Int) { def add(n: Int) = { t += n * base; this } }; val a = new Acc(1); a.add(2).add(3).t }
+  def g(xs: List[Int]): List[Int] = { case class W(v: Int, w: Int); xs.map(x => W(x, x * 2)).sortBy(-_.w).map(_.v) }
+  def h(n: Int) = { object Cnt { var c = 0; def inc() = { c += n; c } }; Cnt.inc(); Cnt.inc() }
+  def main(a: Array[String]): Unit = { println(f(10)); println(g(List(1, 3, 2))); println(h(4)); println(h(5)) } }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "51\nList(3, 2, 1)\n8\n10\n");
+}
+
+#[test]
+fn an_anonymous_iterator_closes_over_a_loop_variable_and_varargs() {
+    // Each pass of a loop gives its anonymous class its own value; a returned iterator keeps the arguments it was built from.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(r#"trait F { def get: Int }
+object T { def main(a: Array[String]): Unit = { var fs = List.empty[F]; for (i <- 1 to 3) fs ::= new F { def get = i * 10 }; println(fs.map(_.get)); def cnt(): F = { var n = 0; new F { def get = { n += 1; n } } }; val c = cnt(); c.get; c.get; val d = cnt(); println(c.get + d.get)
+  def mk(xs: Int*): Iterator[Int] = new Iterator[Int] { private var i = 0; def hasNext = i < xs.length; def next() = { val r = xs(i); i += 1; r } }; println(mk(4, 5, 6).map(_ + 1).toList); for (v <- mk(1, 2)) println(v); println(mk(3, 4).sum); println(mk(1, 2, 3).zipWithIndex.filter(_._2 > 0).toList) } }"#);
+    assert!(ok, "{out}");
+    assert_eq!(
+        out,
+        "List(30, 20, 10)\n4\nList(5, 6, 7)\n1\n2\n7\nList((2,1), (3,2))\n"
+    );
+}
+
+#[test]
+fn nested_types_capture_local_defs_lazy_vals_and_a_self_alias() {
+    // Local `def`s and `lazy val`s are captured as functions, and `self =>` names the lexically enclosing instance even inside a subclass of it.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"object T { trait Shape { def area: Double }; def mk(w: Double)(h: Double): Shape = { val k = w * h; def sq(x: Double) = x * k; lazy val z = { println("once"); sq(2) }; new Shape { def area = z + z } }
+  class Node(val v: Int) { self => var kids = List.empty[Node]; def add(n: Int) = { val c = new Node(n) { override def toString = s"${self.v}>${this.v}" }; kids ::= c; c }; override def toString = s"N$v" }
+  def main(a: Array[String]): Unit = { val s = mk(2)(3); println(s.area); val n = new Node(1); println(n.add(2)); println(n.kids); var log = List.empty[String]; trait L { def l(s: String) = log ::= s }; object A extends L { def go() = { l("a"); l("b") } }; A.go(); println(log); def rec(d: Int): List[() => Int] = if (d == 0) Nil else { class K { def get = d }; val k = new K; (() => k.get) :: rec(d - 1) }; println(rec(3).map(_())) } }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(
+        out,
+        "once\n24.0\n1>2\nList(1>2)\nList(b, a)\nList(3, 2, 1)\n"
+    );
+}
+
+#[test]
+fn a_user_iterator_inherits_the_library_combinators() {
+    // A class writing `hasNext` and `next()` has every `Iterator` member, evaluated lazily.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"class Cnt(n: Int) extends Iterator[Int] { private var i = 0; def hasNext = i < n; def next() = { i += 1; i } }
+class Nat extends Iterator[Int] { var i = 0; def hasNext = true; def next() = { i += 1; i } }
+object T extends App { println(new Cnt(3).toList); println(new Cnt(4).map(_ * 2).filter(_ > 2).mkString(",")); println(new Nat().take(3).toList); val n = new Nat; println(n.takeWhile(_ < 3).toList); println(new Cnt(5).sum); for (x <- new Cnt(2)) print(x); println(); println(new Cnt(3).foldLeft(10)(_ + _)); println(List(9) ++ new Cnt(2)); println(List("a", "b").zip(new Nat)); println(new Cnt(2)); println(new Cnt(5).grouped(2).map(_.sum).toList); println(new Cnt(3).size) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "List(1, 2, 3)\n4,6,8\nList(1, 2, 3)\nList(1, 2)\n15\n12\n16\nList(9, 1, 2)\nList((a,1), (b,2))\n<iterator>\nList(3, 7, 5)\n3\n");
+}
+
+#[test]
+fn a_user_iterable_inherits_the_library_combinators() {
+    // A class writing `iterator` has every `Iterable` member and its `toString`.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"class Bag(xs: Int*) extends Iterable[Int] { def iterator = xs.iterator }
+class Rev[A](xs: Seq[A]) extends Iterable[A] { def iterator: Iterator[A] = new Iterator[A] { var i = xs.length; def hasNext = i > 0; def next() = { i -= 1; xs(i) } } }
+object T extends App { val b = new Bag(3, 1, 2); println(b); println(b.toList.sorted); println(b.map(_ + 1)); println(b.max); println(b.size); println(b.isEmpty); println(b.exists(_ == 2)); val r = new Rev(List("a", "b", "c")); println(r.mkString("-")); println(r.zipWithIndex); for ((x, i) <- r.zipWithIndex) print(x + i); println(); println(r.head); println(r.toSet.size); println(Set(1) ++ b); println(b.groupBy(_ % 2)(1)) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "Iterable(3, 1, 2)\nList(1, 2, 3)\nList(4, 2, 3)\n3\n3\nfalse\ntrue\nc-b-a\nList((c,0), (b,1), (a,2))\nc0b1a2\nc\n3\nSet(1, 3, 2)\nList(3, 1)\n");
+}
+
+#[test]
+fn a_user_ordering_instance_works_wherever_an_ordering_is_taken() {
+    // An `object`/`new` extending `Ordering` has `reverse`, `on`, `lt`, `max`, … and drives `sorted`, `max`, `sortBy` and `TreeSet`.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(r#"case class P(n: String, a: Int)
+object ByAge extends Ordering[P] { def compare(x: P, y: P) = x.a compare y.a }
+object T extends App { val ps = List(P("x", 3), P("y", 1), P("z", 2)); println(ps.sorted(ByAge)); println(ps.max(ByAge)); println(ps.min(ByAge)); println(ps.sorted(ByAge.reverse).map(_.n)); println(ByAge.lt(ps(0), ps(1))); println(ByAge.max(ps(0), ps(1))); val o = new Ordering[Int] { def compare(a: Int, b: Int) = b - a }; println(List(1, 3, 2).sorted(o)); println(o.on[P](_.a).compare(ps(0), ps(1)) < 0); println(ps.sortBy(_.a)(o)); println(ByAge.equiv(ps(0), ps(0))); println(collection.immutable.TreeSet(1, 2, 3)(using o)) }"#);
+    assert!(ok, "{out}");
+    assert_eq!(out, "List(P(y,1), P(z,2), P(x,3))\nP(x,3)\nP(y,1)\nList(x, z, y)\nfalse\nP(x,3)\nList(3, 2, 1)\ntrue\nList(P(x,3), P(z,2), P(y,1))\ntrue\nTreeSet(3, 2, 1)\n");
+}
+
+#[test]
+fn a_user_function_class_is_a_function_value() {
+    // A class extending `Int => Int`, `Function2` or `PartialFunction` is passed, composed, curried and collected with like a literal.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"class Inc extends (Int => Int) { def apply(x: Int) = x + 1 }
+object Even extends PartialFunction[Int, String] { def isDefinedAt(x: Int) = x % 2 == 0; def apply(x: Int) = s"e$x" }
+object T extends App { val f = new Inc; println(f(1)); println(List(1, 2).map(f)); println((f andThen (_ * 2))(3)); println(f.compose((s: String) => s.length)("abc")); println(List(1, 2, 4).collect(Even)); println(Even.lift(3)); println(Even.lift(4)); val add = new Function2[Int, Int, Int] { def apply(a: Int, b: Int) = a + b }; println(List(1, 2, 3).reduce(add)); println(add.curried(1)(2)); println((Even orElse { case n => "o" + n }: PartialFunction[Int, String])(5)) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(
+        out,
+        "2\nList(2, 3)\n8\n4\nList(e2, e4)\nNone\nSome(e4)\n6\n3\no5\n"
+    );
+}
+
+#[test]
+fn a_self_type_puts_its_members_in_scope() {
+    // `this: T =>` and `self: T & U =>` let the body name `T`'s members bare.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(r#"trait HasName { def name: String; val tag = "t" }
+trait Greets { self: HasName => def hi = s"$tag hi ${self.name} $name"; def both(o: HasName) = name + o.name }
+class A(val name: String) extends HasName with Greets
+object T extends App { val a = new A("ann"); println(a.hi); println(a.both(new A("bo"))); trait X { this: HasName & Greets => def z = hi + "!" }; println((new A("q") with X).z) }"#);
+    assert!(ok, "{out}");
+    assert_eq!(out, "t hi ann ann\nannbo\nt hi q q!\n");
+}
+
+#[test]
+fn system_statics() {
+    // `System.arraycopy` with its bounds messages, the clocks, `getenv`, `getProperty`, `lineSeparator` and `sys.env`.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"object T extends App { val a = Array(1, 2, 3, 4, 5); System.arraycopy(a, 0, a, 1, 3); println(a.toList); val t0 = System.nanoTime(); val el = System.nanoTime() - t0; println(el >= 0); println(System.currentTimeMillis() > 1600000000000L); println("a" + System.lineSeparator() + "b"); println(sys.env.getOrElse("NOPE_X", "none")); println(sys.env.get("NOPE_X")); println(System.getenv("NOPE_X")); println(System.getProperty("nope.x", "dflt")); try System.arraycopy(a, 3, a, 0, 4) catch { case e: ArrayIndexOutOfBoundsException => println(e.getMessage) }; val b = new Array[String](3); System.arraycopy(Array("x", "y"), 0, b, 1, 2); println(b.toList); try System.arraycopy(b, 0, b, 2, 2) catch { case e: Exception => println(e.getMessage) }; try System.arraycopy(a, -1, a, 0, 1) catch { case e: Exception => println(e.getMessage) }; try System.arraycopy(a, 1, a, 0, -1) catch { case e: Exception => println(e.getMessage) } }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "List(1, 1, 2, 3, 5)\ntrue\ntrue\na\nb\nnone\nNone\nnull\ndflt\narraycopy: last source index 7 out of bounds for int[5]\nList(null, x, y)\narraycopy: last destination index 4 out of bounds for object array[3]\narraycopy: source index -1 out of bounds for int[5]\narraycopy: length -1 is negative\n");
+}
+
+#[test]
+fn default_initializers_and_multiple_names_in_a_declaration() {
+    // `var a, b: T = _` declares one field per name at its type's default value; `val x, y = e` evaluates `e` once per name.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"class C { var a, b: Int = 2; private var s, t: String = _; var d: Double = _; var c: Char = _; var z: Boolean = _; var l: Long = _; def show = println((a, b, s, t, d, z, l, c.toInt)); def inc() = { a += 1; s = "k"; show } }
+object T extends App { val c = new C; c.show; c.inc(); val x, y = scala.collection.mutable.ListBuffer[Int](); x += 1; println((x, y)); var i, j = 0; i += 1; println(i + j); lazy val p, q: Int = { println("ev"); 7 }; println(p + q) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "(2,2,null,null,0.0,false,0,0)\n(3,2,k,null,0.0,false,0,0)\n(ListBuffer(1),ListBuffer())\n1\nev\nev\n14\n");
+}
+
+#[test]
+fn a_method_named_bare_in_its_class_is_a_function_value() {
+    // `xs.foreach(on)` inside the class passes `this.on` as a function, whatever its arity.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"class Reg { private val hs = scala.collection.mutable.ListBuffer[Int => Unit](); private def on(x: Int): Unit = println("on " + x); def two(a: Int, b: Int) = a * b; def go() = { hs += on; hs.foreach(_(5)); println(List(1, 2, 3).reduce(two)); val f: (Int, Int) => Int = two; println(f(3, 4)) }; def m(o: Option[Int]) = o.map(dbl).getOrElse(0); def dbl(n: Int) = n * 2 }
+object T extends App { val r = new Reg; r.go(); println(r.m(Some(4))) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "on 5\n6\n12\n8\n");
+}
+
+#[test]
+fn a_library_call_is_applied_to_the_clause_after_its_own() {
+    // `xs.map(f)(0)`, `xs.groupBy(f)(k)`, `s.split(",")(1)` apply the result; an ordering clause still belongs to the call.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"object T extends App { val xs = List(1, 2, 3); println(xs.map(_ + 1)(0)); println(xs.groupBy(_ % 2)(1)); println(xs.updated(0, 9)(0)); println(xs.zip(List("a", "b", "c"))(2)._2); println("a,b,c".split(",")(1)); println(xs.scanLeft(0)(_ + _)(3)); println(xs.groupMap(_ % 2)(_ * 10)(0)); println(xs.groupMapReduce(_ % 2)(identity)(_ + _)(1)); println(List((x: Int) => x + 1, (x: Int) => x * 2).reduce(_ andThen _)(5)); println(Map(1 -> List(7, 8)).getOrElse(1, Nil)(1)); println(Vector.fill(3)("z")(2)); println(Array.tabulate(4)(i => i * i)(3)); val f = (x: Int) => x + 1; println(f.andThen(_ * 2)(4)); println(xs.sortBy(-_)(Ordering.Int.reverse)); println(xs.foldLeft(Vector.empty[Int])(_ :+ _)(1)) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(
+        out,
+        "2\nList(1, 3)\n9\nc\nb\n6\nList(20)\n4\n12\n8\nz\n9\n10\nList(1, 2, 3)\n2\n"
+    );
+}
+
+#[test]
+fn a_user_method_keeps_its_own_clause_count() {
+    // A program's `map(f)(tag)` takes both clauses where the library's `map` takes one.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"class Wrap[A](val a: A) { def map[B](f: A => B)(tag: String): String = tag + f(a); def take(n: Int) = List(n, n + 1) }
+object T extends App { println(new Wrap(3).map(_ + 1)("t")); println(new Wrap(1).take(5)(1)) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "t4\n6\n");
+}
+
+#[test]
+fn a_library_module_is_not_dispatched_to_a_user_class() {
+    // `Integer.compare` and `Math.max` stay the JDK's inside a class declaring `compare` and `max`.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"class Acc { def compare(a: Int, b: Int) = 0; def max(a: Int) = a; def by(x: Int) = Integer.compare(x, 3) + Math.max(x, 2); def fill(n: Int) = List.fill(n)(0) }
+object T extends App { val a = new Acc; println(a.by(5)); println(a.fill(2)); println(a.compare(1, 2) + a.max(4)) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "6\nList(0, 0)\n4\n");
+}
+
+#[test]
+fn an_lru_cache_over_linked_nodes() {
+    // A doubly linked list of nodes behind a mutable map, with private helpers passed as functions.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"class Node[K, V](val key: K, var value: V, var prev: Node[K, V] = null, var next: Node[K, V] = null)
+class LRU[K, V](cap: Int) { private val m = collection.mutable.HashMap[K, Node[K, V]](); private var head, tail: Node[K, V] = _
+  private def remove(n: Node[K, V]): Unit = { if (n.prev != null) n.prev.next = n.next else head = n.next; if (n.next != null) n.next.prev = n.prev else tail = n.prev }
+  private def add(n: Node[K, V]): Unit = { n.next = head; n.prev = null; if (head != null) head.prev = n; head = n; if (tail == null) tail = n }
+  def get(k: K): Option[V] = m.get(k).map { n => remove(n); add(n); n.value }
+  def put(k: K, v: V): Unit = { m.get(k).foreach(remove); val n = new Node(k, v); m(k) = n; add(n); if (m.size > cap) { m -= tail.key; remove(tail) } } 
+  def keys = Iterator.iterate(head)(_.next).takeWhile(_ != null).map(_.key).toList }
+object T extends App { val c = new LRU[String, Int](2); c.put("a", 1); c.put("b", 2); println(c.get("a")); c.put("c", 3); println(c.get("b")); println(c.keys) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "Some(1)\nNone\nList(c, a)\n");
+}
+
+#[test]
+fn a_generic_tree_threads_its_implicit_ordering() {
+    // A recursive call through a pattern-bound field receives the enclosing implicit clause.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"abstract class Tr[+A] { def ins[B >: A](x: B)(implicit o: Ordering[B]): Tr[B] = this match { case Lf => Nd(Lf, x); case Nd(l, v) => if (o.lt(x, v)) Nd(l.ins(x), v) else this } }
+case object Lf extends Tr[Nothing]
+case class Nd[A](l: Tr[A], v: A) extends Tr[A]
+object T extends App { println(Lf.ins(3)); println(Lf.ins(3).ins(2)) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "Nd(Lf,3)\nNd(Nd(Lf,2),3)\n");
+}
+
+#[test]
+fn an_instance_of_a_structural_type() {
+    // `new { val z = 3 }`, and a `Function1` instance passed to `map`.
+    // Expected output captured from Scala 3.10.1 (JVM 27.0.1.1, en_US).
+    let (out, ok) = run(
+        r#"object T extends App { val a = new { val z = 3 }; println("k"); val f = new Function1[Int, Int] { def apply(x: Int) = x + 1 }; println(f(3)); println(List(1).map(f)) }"#,
+    );
+    assert!(ok, "{out}");
+    assert_eq!(out, "k\n4\nList(2)\n");
+}

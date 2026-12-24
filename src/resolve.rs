@@ -496,6 +496,14 @@ impl Resolver {
             self.pop_frame();
         }
         for c in &mut prog.classes {
+            // Only a by-reference capture can be rebound; `buf ++= xs` through
+            // any other is the member call.
+            self.immutable.extend(
+                c.captures
+                    .iter()
+                    .filter(|c| !c.by_ref)
+                    .map(|c| c.name.clone()),
+            );
             // A class member sees `this` plus every instance field; the compiler
             // lowers a bare field name to `this.field`, so a lifted `def` that
             // captures one receives that read as its argument.
@@ -630,7 +638,9 @@ impl Resolver {
 
     fn walk_stmt(&mut self, s: &mut Stmt) -> Result<(), String> {
         match &mut s.kind {
-            StmtKind::DefDecl(_) => unreachable!("handled by walk_block"),
+            StmtKind::DefDecl(_) | StmtKind::TypeDecl(_) => {
+                unreachable!("handled by walk_block and `scoping`")
+            }
             StmtKind::Local {
                 name, init, is_val, ..
             } => {
@@ -864,6 +874,17 @@ impl Resolver {
                 for el in elems.iter_mut() {
                     self.walk_expr(el)?;
                 }
+                // A cell handed to a class (see `crate::scoping`) can only come
+                // from a `def` that was handed the cell itself.
+                if let Expr::Collection { ctor, elems, .. } = e {
+                    if let (true, [Expr::Var(n)], Some(&l)) = (
+                        ctor == REF_CAPTURE,
+                        elems.as_slice(),
+                        self.lift_stack.last(),
+                    ) {
+                        self.lifted[l].assigns.insert(n.clone());
+                    }
+                }
                 Ok(())
             }
             Expr::Int(_)
@@ -1002,7 +1023,9 @@ fn cs_block(stmts: &mut [Stmt], sigs: &HashMap<String, Sig>) {
                     cs_expr(e, sigs);
                 }
             }
-            StmtKind::DefDecl(_) => unreachable!("lifted away by `resolve`"),
+            StmtKind::DefDecl(_) | StmtKind::TypeDecl(_) => {
+                unreachable!("removed by `resolve` and `scoping`")
+            }
         }
     }
 }

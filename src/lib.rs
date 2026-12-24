@@ -25,6 +25,7 @@ pub mod parser;
 pub mod rbtree;
 pub mod resolve;
 pub mod rust_ffi;
+pub mod scoping;
 pub mod tiers;
 pub mod timsort;
 

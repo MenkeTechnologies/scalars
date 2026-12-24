@@ -390,6 +390,12 @@ Implemented and checked against the reference `scala`:
   the enclosing-frame locals a local `def` reads are lambda-lifted into extra
   parameters every call site passes (`src/resolve.rs`) — by reference, as the
   `var`'s heap cell, when the `def` assigns one.
+- **Nested types** — a local, inner or anonymous class reads the locals, the
+  enclosing instance (`Outer.this`, a `self =>` alias) and the enclosing
+  `object` around it; `src/scoping.rs` closure-converts what it reads into
+  hidden constructor arguments. A class extending `Ordering`, `Iterator`,
+  `Iterable`, `Seq` or a function type inherits the members the library derives
+  from the ones it writes.
 - **Block-scoped values** — a `val`/`var`, a pattern binder (`case Some(a)`, a
   `catch` arm, a destructuring `val (a, b)`) or a `for` generator that reuses an
   enclosing name shadows it for its own scope only, and the outer binding is

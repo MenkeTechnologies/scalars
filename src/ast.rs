@@ -12,6 +12,17 @@ use std::collections::{HashMap, HashSet};
 /// (see [`ParamSig::by_ref`]): `$ref(n)` passes `n`'s cell, not its value.
 pub const REF_CAPTURE: &str = "$ref";
 
+/// A local the class was declared among, or its enclosing instance, kept in a
+/// hidden field (see [`crate::scoping`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Capture {
+    /// The hidden field, which is also the name the class body reads.
+    pub name: String,
+    pub ty: Option<String>,
+    /// The field holds the binding's heap CELL: a `var` both sides write.
+    pub by_ref: bool,
+}
+
 /// One implicit conversion: the type it converts FROM, the type it converts TO,
 /// and the name that performs it — a plain function for `implicit def`, or a
 /// `Conversion` instance whose `apply` is called.
@@ -110,6 +121,21 @@ pub struct Program {
     /// whose type matches. An annotation is required, because the type is the
     /// only thing that selects one.
     pub implicits: Vec<(String, String)>,
+    /// The types declared as members of a class or object, by its name. This
+    /// and the three tables below are what [`crate::scoping`] reads of where
+    /// the parser found each declaration.
+    pub member_types: HashMap<String, Vec<String>>,
+    /// The types declared in a block, each also marked there by a
+    /// [`StmtKind::TypeDecl`].
+    pub local_types: HashSet<String>,
+    /// The types a template's self-type clause (`this: T with U =>`) names, by
+    /// template.
+    pub self_types: HashMap<String, Vec<String>>,
+    /// `self =>` — the alias a type's body gives `this`, by the type's name.
+    pub self_aliases: HashMap<String, String>,
+    /// The enclosing types, outermost first, of each function hoisted out of an
+    /// `object` body: an extension method reads the object's members bare.
+    pub func_owners: HashMap<String, Vec<String>>,
 }
 
 /// One conditional given (see [`Program::cond_givens`]).
@@ -186,6 +212,11 @@ pub struct ClassDecl {
     /// Methods (`def`s) declared in the class body. Compiled as global
     /// subroutines named `Class$method` with an implicit leading `this` param.
     pub methods: Vec<Func>,
+    /// What the class captures from around its declaration. Each is a
+    /// constructor argument after [`Self::params`] and a field (listed in
+    /// [`Self::field_names`]), never part of a case class's product. Filled by
+    /// [`crate::scoping`].
+    pub captures: Vec<Capture>,
 }
 
 /// An `object` / `case object` singleton. Its `val`s become program globals
@@ -356,6 +387,9 @@ pub enum StmtKind {
     /// [`Program::functions`], and deletes the statement. The compiler therefore
     /// never sees this variant.
     DefDecl(Func),
+    /// Where the named types were declared in a block. Consumed by
+    /// [`crate::scoping`]; none survives into the compiler.
+    TypeDecl(Vec<String>),
 }
 
 /// One enumerator of a `for` comprehension: a range generator, a collection

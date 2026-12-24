@@ -416,6 +416,12 @@ struct ClassMeta {
     /// gives a bare field reference inside the class its CLASS (`s.show` on a
     /// field `s: Show[A]` is that trait's method).
     field_types: HashMap<String, String>,
+    /// The class of the program each method answers an instance of, by its
+    /// declared return type, own and inherited.
+    result_classes: HashMap<String, String>,
+    /// The fields a self type puts in scope: read through `this`, but not part
+    /// of this type's own record.
+    self_fields: HashSet<String>,
 }
 
 /// Compile-time singleton-object shape.
@@ -672,6 +678,7 @@ fn compile_inner(prog: &Program, debug: bool) -> Result<Chunk, String> {
         let mut field_convs = HashMap::new();
         let mut member_widths = HashMap::new();
         let mut field_types: HashMap<String, String> = HashMap::new();
+        let mut result_classes = HashMap::new();
         for anc in mro.iter().rev().filter_map(|a| by_name.get(a.as_str())) {
             for (p, ty) in anc.params.iter().zip(&anc.param_tys) {
                 member_widths.insert(p.clone(), declared_width(ty.as_deref().unwrap_or("")));
@@ -680,6 +687,15 @@ fn compile_inner(prog: &Program, debug: bool) -> Result<Chunk, String> {
                 }
                 if let Some(c) = declared_conv(ty.as_deref()) {
                     field_convs.insert(p.clone(), c);
+                }
+            }
+            for c in &anc.captures {
+                member_widths.insert(
+                    c.name.clone(),
+                    declared_width(c.ty.as_deref().unwrap_or("")),
+                );
+                if let Some(t) = &c.ty {
+                    field_types.insert(c.name.clone(), base_type(t));
                 }
             }
             for s in &anc.body {
@@ -697,6 +713,14 @@ fn compile_inner(prog: &Program, debug: bool) -> Result<Chunk, String> {
                 }
             }
             for m in &anc.methods {
+                match m.ret_ty.as_deref().map(base_type) {
+                    Some(t) if by_name.contains_key(t.as_str()) => {
+                        result_classes.insert(m.name.clone(), t);
+                    }
+                    _ => {
+                        result_classes.remove(&m.name);
+                    }
+                }
                 member_widths.insert(
                     m.name.clone(),
                     declared_width(m.ret_ty.as_deref().unwrap_or("")),
@@ -729,6 +753,8 @@ fn compile_inner(prog: &Program, debug: bool) -> Result<Chunk, String> {
                 member_widths,
                 field_convs,
                 field_types,
+                result_classes,
+                self_fields: HashSet::new(),
                 own_methods: cd
                     .methods
                     .iter()
@@ -737,6 +763,21 @@ fn compile_inner(prog: &Program, debug: bool) -> Result<Chunk, String> {
                     .collect(),
             },
         );
+    }
+    // A self type (`this: T =>`) puts `T`'s members in scope in the template.
+    for (owner, types) in &prog.self_types {
+        let mut fields = HashSet::new();
+        let mut methods = HashSet::new();
+        for t in types.iter().filter_map(|t| lin.get(t)).flatten() {
+            if let Some(cd) = by_name.get(t.as_str()) {
+                fields.extend(cd.params.iter().chain(&cd.field_names).cloned());
+                methods.extend(cd.methods.iter().map(|m| m.name.clone()));
+            }
+        }
+        if let Some(meta) = class_meta.get_mut(owner) {
+            meta.responds.extend(methods);
+            meta.self_fields = fields;
+        }
     }
     // Index singleton objects.
     let mut obj_meta = HashMap::new();
@@ -1162,6 +1203,7 @@ fn builtin_case1(name: &str, field: &str) -> ClassDecl {
         body: Vec::new(),
         field_names: vec![field.to_string()],
         methods: Vec::new(),
+        captures: Vec::new(),
     }
 }
 
@@ -1540,6 +1582,10 @@ impl Compiler {
             StmtKind::DefDecl(f) => Err(format!(
                 "scalars: internal: unresolved local def `{}`",
                 f.name
+            )),
+            StmtKind::TypeDecl(names) => Err(format!(
+                "scalars: internal: unscoped local type `{}`",
+                names.join("`, `")
             )),
         }
     }
@@ -2671,6 +2717,7 @@ impl Compiler {
                 self.b.emit(Op::CallBuiltin(crate::host::SISTYPE, 2), 0);
                 fail_jumps.push(self.b.emit(Op::JumpIfFalse(0), 0));
                 if name != "_" {
+                    self.type_binder(name, Some(ty));
                     // A typed pattern on an integral type binds the NUMBER: a box
                     // widened to `Any` is opened (`case l: Long => l * 2`).
                     if matches!(
@@ -2859,11 +2906,31 @@ impl Compiler {
                     self.obj_counter += 1;
                     let fp = self.declare_place(&format!(" fld_{}", self.obj_counter));
                     self.emit_store(fp);
+                    if let Pattern::Bind(n) | Pattern::At { name: n, .. } = elem {
+                        let ty = self.classes[name].field_types.get(fname).cloned();
+                        self.type_binder(n, ty.as_deref());
+                    }
                     self.match_pattern(elem, fp, fail_jumps)?;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Give the pattern variable `name` the static type `ty` when that names a
+    /// class of the program, which is what supplies a method called on it with
+    /// its defaults and its implicit clause. Any other type — a type parameter
+    /// reads like one — leaves it untyped.
+    fn type_binder(&mut self, name: &str, ty: Option<&str>) {
+        match ty.filter(|t| self.classes.contains_key(&base_type(t))) {
+            Some(t) => {
+                let w = self.binding_width(Some(t), None);
+                self.widths.insert(name.to_string(), w);
+            }
+            None => {
+                self.widths.remove(name);
+            }
+        }
     }
 
     /// Bind a pattern variable `name` to the value at `vplace`. A frame holds
@@ -3407,6 +3474,16 @@ impl Compiler {
                 return Ok(());
             }
             if self.class_defines_method(&cname, name) {
+                if let Some(n) = self.method_value_arity(&cname, name) {
+                    let params: Vec<String> = (0..n).map(|i| format!("$eta{i}")).collect();
+                    let args = params.iter().cloned().map(Expr::Var).collect();
+                    let call = Expr::Call {
+                        name: name.to_string(),
+                        args,
+                        line: 0,
+                    };
+                    return self.lambda(&params, &call, false);
+                }
                 // Virtual: a subtype may override this member, so the receiver's
                 // runtime tag decides (the single-implementation case collapses
                 // back to a direct call in `dispatch_instance_method`).
@@ -4033,6 +4110,26 @@ impl Compiler {
         }
     }
 
+    /// Whether `recv` names a library module (`Integer`, `Math`, `List`), whose
+    /// members no class of the program implements: a capitalized name nothing
+    /// in scope binds, or one of the numeric modules in full.
+    fn is_library_module(&self, recv: &Expr) -> bool {
+        let Expr::Var(n) = recv else {
+            return boxed_module(recv).is_some() || math_module(recv).is_some();
+        };
+        let in_scope = self.vals.contains_key(n)
+            || self.global_binds.contains(n)
+            || self.companions.contains_key(n)
+            || self.func_arity.contains_key(n)
+            || self.imports.contains_key(n)
+            || self.scope.as_ref().is_some_and(|s| s.slots.contains_key(n))
+            || self
+                .current_class
+                .as_ref()
+                .is_some_and(|(_, fields)| fields.contains(n));
+        self.is_library_name(n) && !in_scope && (n == "math" || n.starts_with(char::is_uppercase))
+    }
+
     /// Whether `recv` is `scala.io.StdIn`: in full, as `io.StdIn`, or as a
     /// bare `StdIn` an import brought into scope.
     fn is_stdin(&self, recv: &Expr) -> bool {
@@ -4050,6 +4147,17 @@ impl Compiler {
     fn is_exit_owner(&self, recv: &Expr) -> bool {
         self.is_library_object(recv, "sys", &["scala", "sys"])
             || self.is_library_object(recv, "System", &["java", "lang", "System"])
+    }
+
+    /// The qualified host name of a `java.lang.System` static, or of `sys.env`.
+    fn system_member(&self, recv: &Expr, name: &str) -> Option<String> {
+        if self.is_library_object(recv, "System", &["java", "lang", "System"])
+            && !matches!(name, "exit" | "out" | "err" | "in")
+        {
+            return Some(format!("java.System.{name}"));
+        }
+        (name == "env" && self.is_library_object(recv, "sys", &["scala", "sys"]))
+            .then(|| "java.System.sys$env".to_string())
     }
 
     /// `Console.println(x)`, `System.out.print(x)`, `Console.out.printf(fmt, …)`
@@ -4117,6 +4225,22 @@ impl Compiler {
         self.classes
             .get(cname)
             .is_some_and(|m| m.responds.contains(method))
+    }
+
+    /// The parameter count of the function a bare `name` denotes inside `cname`
+    /// when it names a method taking one explicit clause (`xs.foreach(remove)`);
+    /// `None` when the bare name is a call.
+    fn method_value_arity(&self, cname: &str, name: &str) -> Option<usize> {
+        let meta = self.classes.get(cname)?;
+        let (params, sig, captured) = std::iter::once(cname)
+            .chain(meta.supers.iter().map(String::as_str))
+            .find_map(|o| self.func_sig.get(&method_sub_name(o, name)))?;
+        let explicit = sig.iter().filter(|s| !s.implicit_clause);
+        let one_clause = sig
+            .iter()
+            .all(|s| s.implicit_clause || !(s.clause_start || s.by_name || s.vararg));
+        let n = explicit.count().min(params.len() - captured);
+        (n > 0 && one_clause).then_some(n)
     }
 
     /// The type that owns `cname`'s implementation of `method` (the subroutine
@@ -5088,12 +5212,21 @@ impl Compiler {
             Some(meta) => meta.arity,
             None => return Err(format!("scalars: not found: type {name} (line {line})")),
         };
+        // What the class captures travels after the arguments the program wrote.
+        let (args, captures) = match args {
+            [written @ .., Expr::Collection { ctor, elems, .. }]
+                if ctor == crate::scoping::CAPTURES =>
+            {
+                (written, elems.as_slice())
+            }
+            _ => (args, &[][..]),
+        };
         // An auxiliary constructor (`def this(…)`) taking this many arguments.
         let aux = crate::parser::aux_ctor_name(name, args.len());
         if args.len() != arity && self.func_arity.contains_key(&aux) {
             return self.expr(&Expr::Call {
                 name: aux,
-                args: args.to_vec(),
+                args: args.iter().chain(captures).cloned().collect(),
                 line,
             });
         }
@@ -5104,11 +5237,12 @@ impl Compiler {
                 args.len()
             ));
         }
-        for a in &args {
+        for a in args.iter().chain(captures) {
             self.expr(a)?;
         }
         let nidx = self.b.add_name(&ctor_name(name));
-        self.b.emit(Op::Call(nidx, args.len() as u8), line);
+        self.b
+            .emit(Op::Call(nidx, (args.len() + captures.len()) as u8), line);
         Ok(())
     }
 
@@ -6562,6 +6696,18 @@ impl Compiler {
         if let Some(e) = self.console_print(recv, name, args, line) {
             return self.expr(&e);
         }
+        if let Some(member) = self.system_member(recv, name) {
+            for a in args {
+                self.expr(a)?;
+            }
+            let nc = self.b.add_constant(Value::str(member));
+            self.b.emit(Op::LoadConst(nc), line);
+            self.b.emit(
+                Op::CallBuiltin(crate::host::BOXED, args.len() as u8 + 1),
+                line,
+            );
+            return Ok(());
+        }
         if name == "exit" && args.len() == 1 && self.is_exit_owner(recv) {
             self.expr(&args[0])?;
             self.b.emit(Op::CallBuiltin(crate::host::SYS_EXIT, 1), line);
@@ -7176,7 +7322,8 @@ impl Compiler {
                 }
             }
         }
-        if let Some(classes) = self.method_index.get(name).cloned() {
+        let classes = self.method_index.get(name).cloned();
+        if let Some(classes) = classes.filter(|_| !self.is_library_module(recv)) {
             return self.dispatch_instance_method(recv, name, args, &classes, line);
         }
         // A SAM trait's method that no class implements: every receiver is a
@@ -7942,12 +8089,23 @@ impl Compiler {
                 .map(|(p, _)| p.clone())
                 .collect(),
         );
+        // Its captures arrive after the written arguments; a `var`'s is its cell.
+        let mut boxed = boxed_vars(&cd.body, &self.by_name_callees, &self.default_refs);
+        for c in &cd.captures {
+            slots.insert(c.name.clone(), slots.len() as u16);
+            if c.by_ref {
+                boxed.insert(c.name.clone());
+            } else {
+                self.vals.insert(c.name.clone(), true);
+            }
+        }
+        let argc = slots.len();
         self.scope = Some(Scope {
             slots,
-            next_slot: cd.params.len() as u16,
-            boxed: boxed_vars(&cd.body, &self.by_name_callees, &self.default_refs),
+            next_slot: argc as u16,
+            boxed,
         });
-        for i in (0..cd.params.len()).rev() {
+        for i in (0..argc).rev() {
             self.b.emit(Op::SetSlot(i as u16), 0);
         }
         self.emit_f32_param_tys(&cd.param_tys, 0);
@@ -8150,6 +8308,16 @@ impl Compiler {
         for i in (0..=m.params.len()).rev() {
             self.b.emit(Op::SetSlot(i as u16), 0);
         }
+        // A captured `var` is read and written through its cell, which the body
+        // holds as it would a boxed local of its own.
+        for c in cd.captures.iter().filter(|c| c.by_ref) {
+            self.emit_field_get_this(&c.name);
+            let place = self.declare_place(&c.name);
+            self.emit_store(place);
+            if let Some(scope) = self.scope.as_mut() {
+                scope.boxed.insert(c.name.clone());
+            }
+        }
         self.emit_f32_params(&m.sig, 1);
         let saved_class = self.current_class.take();
         // The field set is the *flattened* one, so a method inherited into a
@@ -8157,7 +8325,13 @@ impl Compiler {
         let fields = self
             .classes
             .get(&cd.name)
-            .map(|m| m.field_names.iter().cloned().collect())
+            .map(|m| {
+                m.field_names
+                    .iter()
+                    .chain(&m.self_fields)
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
         let saved_ret = std::mem::replace(&mut self.ret_conv, declared_conv(m.ret_ty.as_deref()));
         self.current_class = Some((cd.name.clone(), fields));
@@ -9191,8 +9365,30 @@ impl Compiler {
                 .filter(|m| m.is_case)
                 .map(|_| name.clone()),
             Expr::Var(n) => self.widths.get(n).and_then(|w| w.cls.clone()),
+            Expr::Method {
+                recv, name, args, ..
+            } => self.member_class(recv, name, args),
             _ => None,
         }
+    }
+
+    /// The class of the program that the member call `recv.name(args)` answers
+    /// an instance of, from the declared type of the method or field.
+    fn member_class(&self, recv: &Expr, name: &str, args: &[Expr]) -> Option<String> {
+        let singleton = match recv {
+            Expr::Var(o) => self.objects.get(o),
+            _ => None,
+        };
+        let owner = match singleton {
+            Some(o) => o.supers.iter().find(|s| self.classes.contains_key(*s))?,
+            None => &self.class_of(recv)?,
+        };
+        let meta = self.classes.get(owner)?;
+        meta.result_classes
+            .get(name)
+            .or_else(|| meta.field_types.get(name).filter(|_| args.is_empty()))
+            .filter(|t| self.classes.contains_key(*t))
+            .cloned()
     }
 
     /// The width of the ELEMENTS of a collection-valued expression — the width
@@ -9715,6 +9911,11 @@ impl Compiler {
         }
         if let Some(w) = boxed_module(recv).and_then(|m| java_box_member_width(&m, name)) {
             return w;
+        }
+        if matches!(name, "nanoTime" | "currentTimeMillis")
+            && self.system_member(recv, name).is_some()
+        {
+            return NumTy::Long;
         }
         if name == "toLong" {
             return NumTy::Long;
@@ -10580,7 +10781,7 @@ fn body_any(body: &[Stmt], pred: &impl Fn(&Expr) -> bool) -> bool {
         StmtKind::While { cond, body } => expr_any(cond, pred) || body_any(body, pred),
         StmtKind::Return(e) => e.as_ref().is_some_and(|e| expr_any(e, pred)),
         // Lifted into `Program::functions` before compiling, and scanned there.
-        StmtKind::DefDecl(_) => false,
+        StmtKind::DefDecl(_) | StmtKind::TypeDecl(_) => false,
     })
 }
 
@@ -10742,7 +10943,7 @@ fn stmts_have_return(stmts: &[Stmt]) -> bool {
         }
         // Lifted into `Program::functions` before compiling; its own `return`s
         // are local to it, not to the enclosing body.
-        StmtKind::DefDecl(_) => false,
+        StmtKind::DefDecl(_) | StmtKind::TypeDecl(_) => false,
     })
 }
 
@@ -12739,7 +12940,7 @@ impl<'a> BoxScan<'a> {
                 }
                 // Lifted into `Program::functions` by `resolve` before compiling,
                 // and scanned there as a frame of its own.
-                StmtKind::DefDecl(_) => {}
+                StmtKind::DefDecl(_) | StmtKind::TypeDecl(_) => {}
             }
         }
     }
@@ -13010,7 +13211,7 @@ fn fv_block(
                 }
             }
             // Lifted into `Program::functions` before compiling.
-            StmtKind::DefDecl(_) => {}
+            StmtKind::DefDecl(_) | StmtKind::TypeDecl(_) => {}
         }
     }
 }

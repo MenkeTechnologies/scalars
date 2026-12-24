@@ -497,9 +497,9 @@ reported as parse/compile errors, never silently mis-run.
   without a receiver is not rewritten to the extension form.
 - **Anonymous classes.** `new T { def m = … }`, `new C(args) { … }` and
   `new C(args) with M1 with M2` declare a fresh class extending the named
-  parents and construct it. Like a named class, its body sees top-level and
-  entry-object bindings but does NOT capture a local of an enclosing `def`.
-  Structural `new { … }` (no parent) is not modelled.
+  parents and construct it; `new { … }` extends nothing. The body captures what
+  it reads of the locals, the enclosing instance and the enclosing `object`
+  around it, as any nested type does (`src/scoping.rs`).
 - **`Option.empty`, `Option.when(c)(v)`, `Option.unless(c)(v)`** (the value by
   name), **`opt.zip(other)`**; **`Try { … }`** with a block, qualified or not;
   **`val a, b = e`** (one evaluation of `e` per name);
@@ -1465,11 +1465,6 @@ reported as parse/compile errors, never silently mis-run.
   supported: the infix use dispatches on the left operand's runtime class, so
   `a + b` calls `V$+` for a `V` and stays plain arithmetic for a number, and
   `p += q` expands to `p = p + q` as SLS 6.12.4 specifies.
-- **Anonymous classes.** `new Greeter { def greet(n: String) = … }` is
-  refused (`trait Greeter is abstract; it cannot be instantiated`). The body
-  would be a class declared inside an expression, and a class here cannot
-  capture the locals of the frame that declares it (see below), which is what
-  an anonymous class body reads most often.
 - **A companion `apply` overloaded by parameter TYPE on a `case class`.**
   `case class Pt(x: Int); object Pt { def apply(s: String) = … }`: `Pt("41")`
   has the constructor's arity, so it constructs, where Scala resolves the
@@ -2181,16 +2176,11 @@ reported as parse/compile errors, never silently mis-run.
   the object is kept under the JVM's name for it, `Q$`, so its members and the
   class's never share a subroutine, `Q.m` reaches the object, and a bare
   `Q(…)` calls the companion's `apply` when it declares one.
-- **A type declared inside a `def` body cannot capture that frame's locals.**
-  `def f(k: Int) = { class C(val n: Int) { def g = n + k }; new C(1).g }` is
-  legal Scala and aborts here: the class is modelled as a top-level one, so `k`
-  is simply an unresolved name and fails the way any unresolved name in a class
-  body fails (``+` is not defined between `1` and `null``). The `App` body's own
-  `val`s are program globals, so a member class DOES read those
-  (`val k = 10; class C(val n: Int) { def g = n + k }` answers 11) — it is the
-  `def`/lambda frames that a class body cannot reach into. Closing it means
-  lambda-lifting captures into constructor fields, the way [`crate::resolve`]
-  already lifts them for a nested `def`.
+- **A local `object` that is a `case object`, an implicit instance or a
+  companion cannot capture.** Such an object stays a program-wide singleton, so
+  a local of the enclosing `def` it reads is an unresolved name. A plain local
+  `object`, and every local, inner or anonymous class, does capture
+  (`src/scoping.rs`).
 - **A nested `object` that is itself an entry point is refused.**
   `object T extends App { object U extends App { … } }` and the `def main`
   spelling of the same both exit with ``nested entry object `U```, where Scala

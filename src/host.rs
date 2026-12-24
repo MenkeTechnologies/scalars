@@ -2915,6 +2915,8 @@ enum DerivedFn {
     Curried(Value, usize, Vec<Value>),
     /// A library method's by-name argument, not yet evaluated (see [`BYNAME`]).
     ByName(Value),
+    /// An instance of a user class extending `A => B` or `PartialFunction`.
+    User(Value),
 }
 
 /// A live Scala class instance behind a [`HeapVal::Record`].
@@ -3454,6 +3456,10 @@ fn ordering_method(
     args: &[Value],
 ) -> Option<Result<Value, String>> {
     let (key, lt, reversed) = as_ordering(recv)?;
+    // A user instance has members of its own besides these.
+    if with_obj(recv, |_| ()).is_some() && !DERIVED_ORDERING_MEMBERS.contains(&name) {
+        return None;
+    }
     let cmp = |vm: &mut VM| ordering_cmp(vm, recv, &args[0], &args[1]);
     Some(match (name, args.len()) {
         ("reverse", 0) => Ok(match (ordering_chain(recv), ordering_tuple_parts(recv)) {
@@ -3540,6 +3546,9 @@ fn as_ordering(v: &Value) -> Option<(Value, Value, bool)> {
             }) => Some((key.clone(), lt.clone(), *reversed)),
             _ => None,
         })
+        // A user instance (`object ByAge extends Ordering[P]`) decides by its
+        // own `compare`, which stands where a `fromLessThan`'s function does.
+        .or_else(|| library_base(v, &["Ordering"]).map(|_| (Value::Undef, v.clone(), false)))
     } else {
         None
     }
@@ -3623,6 +3632,7 @@ fn ordering_cmp_outer(
     let (a, b) = if swap_keys { (b, a) } else { (a, b) };
     let base = match lt {
         Value::Undef => cmp_vm(vm, &a, &b)?,
+        ord if with_obj(&ord, |_| ()).is_some() => user_ordering_cmp(vm, &ord, a, b)?,
         // `Ordering.fromLessThan(lt)` is defined by its `lt` alone: equal when
         // neither side is less than the other.
         f => {
@@ -3679,6 +3689,9 @@ fn ordering_lt(
     };
     match lt {
         Value::Undef => Ok(by_compare(cmp_vm(vm, &a, &b)?)),
+        ord if with_obj(&ord, |_| ()).is_some() => {
+            Ok(by_compare(user_ordering_cmp(vm, &ord, a, b)?))
+        }
         f if or_equal => Ok(!truthy(&invoke_closure(vm, &f, &[b, a])?)),
         f => Ok(truthy(&invoke_closure(vm, &f, &[a, b])?)),
     }
@@ -5933,7 +5946,10 @@ fn invoke_closure(vm: &mut VM, clo: &Value, args: &[Value]) -> Result<Value, Str
     if seq_kind(clo).is_some() || is_map(clo) {
         return apply_value(vm, clo, args);
     }
-    Err("scalars: value is not a function".to_string())
+    // An instance of a class extending `Int => Int`, or anything else with an
+    // `apply` of its own.
+    call_user_method(vm, clo, "apply", args)
+        .unwrap_or_else(|| Err("scalars: value is not a function".to_string()))
 }
 
 /// Apply a composed function value (see [`DerivedFn`]).
@@ -5963,6 +5979,7 @@ fn invoke_derived(vm: &mut VM, d: &DerivedFn, args: &[Value]) -> Result<Value, S
             invoke_closure(vm, f, std::slice::from_ref(&mid))
         }
         DerivedFn::ByName(thunk) => invoke_closure(vm, thunk, &[]),
+        DerivedFn::User(f) => invoke_closure(vm, f, args),
         DerivedFn::Tupled(f) => {
             let parts = as_seq_or_tuple(&arg).unwrap_or_else(|| vec![arg.clone()]);
             invoke_closure(vm, f, &parts)
@@ -6001,9 +6018,14 @@ fn is_defined_at(vm: &mut VM, clo: &Value, arg: &Value) -> Result<bool, String> 
             | DerivedFn::Untupled(_)
             | DerivedFn::Curried(..)
             | DerivedFn::ByName(_) => Ok(true),
-            DerivedFn::AndThen(f, _) | DerivedFn::Compose(_, f) => is_defined_at(vm, f, arg),
+            DerivedFn::AndThen(f, _) | DerivedFn::Compose(_, f) | DerivedFn::User(f) => {
+                is_defined_at(vm, f, arg)
+            }
             DerivedFn::OrElse(a, b) => Ok(is_defined_at(vm, a, arg)? || is_defined_at(vm, b, arg)?),
         };
+    }
+    if let Some(r) = call_user_method(vm, clo, "isDefinedAt", std::slice::from_ref(arg)) {
+        return r.map(|v| truthy(&v));
     }
     let meta = as_closure(clo).ok_or_else(|| "scalars: value is not a function".to_string())?;
     let Some(idx) = meta.defined_idx else {
@@ -9666,6 +9688,21 @@ fn method_call_inner(vm: &mut VM, recv: Value, name: String, mut args: Vec<Value
         }
     }
 
+    // A user `Iterator`/`Iterable` where a collection's member takes one.
+    if TAKES_ITERABLE.contains(&name.as_str()) && with_obj(&recv, |_| ()).is_none() {
+        for a in args.iter_mut() {
+            match user_collection(vm, a) {
+                // `zip` reads only as far as its receiver goes.
+                Ok(Some(items)) if name == "zip" => *a = items,
+                Ok(Some(items)) => {
+                    *a = method_call(vm, items, "toList".to_string(), Vec::new());
+                }
+                Ok(None) => {}
+                Err(e) => return fault(vm, e),
+            }
+        }
+    }
+
     if let Some(r) = using_manager_member(&recv, &name, &args) {
         return r.unwrap_or_else(|e| fault(vm, e));
     }
@@ -9823,6 +9860,12 @@ fn method_call_inner(vm: &mut VM, recv: Value, name: String, mut args: Vec<Value
             Ok(v) => v,
             Err(e) => fault(vm, e),
         };
+    }
+
+    match library_view(vm, &recv, &name) {
+        Ok(Some(view)) => return method_call(vm, view, name, args),
+        Ok(None) => {}
+        Err(e) => return fault(vm, e),
     }
 
     // `o.f(x)` where `f` names a FIELD rather than a method is `o.f.apply(x)` —
@@ -13443,7 +13486,7 @@ fn closure_method(vm: &mut VM, recv: &Value, name: &str, args: &[Value]) -> Resu
         // A trailing application folded into the call applies the result.
         ("tupled", _) => derived(vm, DerivedFn::Tupled(recv.clone()), args),
         (UNTUPLED_METHOD, _) => derived(vm, DerivedFn::Untupled(recv.clone()), args),
-        ("curried", _) => match as_closure(recv).map(|c| usize::from(c.params)) {
+        ("curried", _) => match function_arity(recv) {
             Some(arity) if arity >= 2 => {
                 let mut f = heap_push(HeapVal::Derived(DerivedFn::Curried(
                     recv.clone(),
@@ -13484,6 +13527,11 @@ fn truthy(v: &Value) -> bool {
 /// (`Ordering.Tuple2`). Any other pairing compares equal, which leaves the sort
 /// — stable in both languages — holding the input order.
 fn value_cmp(a: &Value, b: &Value) -> Ordering {
+    // A box a generic parameter widened its argument to orders as its number.
+    if as_boxed(a).is_some() || as_boxed(b).is_some() {
+        let open = |v: &Value| as_boxed(v).map_or_else(|| v.clone(), |(_, n)| Value::int(n));
+        return value_cmp(&open(a), &open(b));
+    }
     if let Some((x, y)) = dec_pair(a, b) {
         return x.compare(&y);
     }
@@ -13881,10 +13929,7 @@ fn declared_ordering_cmp(vm: &mut VM, a: &Value, b: &Value) -> Option<Result<Ord
         ordering_cmp(vm, &ord, a, b)
     } else {
         // A `given Ordering[C] with { def compare … }` instance.
-        let args = [a.clone(), b.clone()];
-        call_user_method(vm, &ord, "compare", &args)
-            .unwrap_or_else(|| Err("scalars: Ordering instance has no compare".into()))
-            .map(|v| v.to_int().cmp(&0))
+        user_ordering_cmp(vm, &ord, a.clone(), b.clone())
     };
     IN_ORDERING.with(|f| f.set(false));
     Some(r)
@@ -13960,6 +14005,132 @@ fn ordered_derived_method(
         "<=" => o != Ordering::Greater,
         _ => o != Ordering::Less,
     })))
+}
+
+/// The members `scala.math.Ordering` derives from an instance's `compare`.
+const DERIVED_ORDERING_MEMBERS: &[&str] = &[
+    "compare", "lt", "gt", "lteq", "gteq", "equiv", "max", "min", "reverse", "on", "orElse",
+    "orElseBy",
+];
+
+/// Three-way comparison under a user `Ordering` instance's `compare`.
+fn user_ordering_cmp(vm: &mut VM, ord: &Value, a: Value, b: Value) -> Result<Ordering, String> {
+    call_user_method(vm, ord, "compare", &[a, b])
+        .unwrap_or_else(|| Err("scalars: Ordering instance has no compare".into()))
+        .map(|v| v.to_int().cmp(&0))
+}
+
+/// The parameter count of a function value: a literal's, or that of the
+/// `FunctionN` a user instance's class extends.
+fn function_arity(f: &Value) -> Option<usize> {
+    if let Some(DerivedFn::User(instance)) = as_derived(f) {
+        return library_base(&instance, &["Function2", "Function3", "Function4"])
+            .and_then(|n| n["Function".len()..].parse().ok());
+    }
+    as_closure(f).map(|c| usize::from(c.params))
+}
+
+/// The first of the library types `names` that `v`'s class extends, `v` being
+/// an instance of a class of the program. A type the program declares itself
+/// under such a name is not the library's.
+fn library_base(v: &Value, names: &[&'static str]) -> Option<&'static str> {
+    let class = with_obj(v, |o| Arc::clone(&o.class))?;
+    TYPES.with(|t| {
+        let types = t.borrow();
+        let supers = &types.get(&*class)?.supers;
+        names
+            .iter()
+            .find(|n| supers.iter().any(|s| s == *n) && !types.contains_key(**n))
+            .copied()
+    })
+}
+
+const FUNCTION_TYPES: &[&str] = &[
+    "Function0",
+    "Function1",
+    "Function2",
+    "Function3",
+    "Function4",
+    "PartialFunction",
+];
+
+/// The library value whose `name` an instance of a user class extending a
+/// library collection or function type inherits: the class writes the abstract
+/// members (`hasNext`/`next`, `iterator`, `apply`) and everything else is
+/// derived from them.
+///
+/// An `Iterator` becomes a lazy view advancing the instance on demand, a
+/// collection the strict one its type builds by default (`Iterable` and `Seq` a
+/// `List`, `IndexedSeq` a `Vector`), and a function its `apply`. `None` for any
+/// other instance, and for the members every object has.
+fn library_view(vm: &mut VM, recv: &Value, name: &str) -> Result<Option<Value>, String> {
+    const ANY: &[&str] = &[
+        "toString", "hashCode", "equals", "==", "!=", "eq", "ne", "getClass", "##",
+    ];
+    let own = with_obj(recv, |o| o.fields.iter().any(|(f, _)| **f == *name));
+    if own != Some(false) || ANY.contains(&name) {
+        return Ok(None);
+    }
+    if let Some(items) = user_collection(vm, recv)? {
+        return Ok(Some(items));
+    }
+    let function = library_base(recv, FUNCTION_TYPES);
+    if function.is_some() && !matches!(name, "apply" | "isDefinedAt") {
+        return Ok(Some(heap_push(HeapVal::Derived(DerivedFn::User(
+            recv.clone(),
+        )))));
+    }
+    Ok(None)
+}
+
+/// The collection members taking another collection.
+const TAKES_ITERABLE: &[&str] = &[
+    "++",
+    "++=",
+    "--",
+    "--=",
+    "++:",
+    ":++",
+    ":::",
+    "addAll",
+    "appendAll",
+    "appendedAll",
+    "concat",
+    "corresponds",
+    "diff",
+    "intersect",
+    "prependAll",
+    "prependedAll",
+    "sameElements",
+    "union",
+    "zip",
+    "zipAll",
+];
+
+/// The collection part of [`library_view`].
+fn user_collection(vm: &mut VM, v: &Value) -> Result<Option<Value>, String> {
+    if library_base(v, &["Iterator", "AbstractIterator"]).is_some() {
+        let view = new_lazy(Vec::new(), LazySrc::User { it: v.clone() });
+        if let Some(mut l) = as_lazy(&view) {
+            l.iter = true;
+            set_lazy(&view, l);
+        }
+        return Ok(Some(view));
+    }
+    const COLLECTIONS: &[&str] = &["IndexedSeq", "Seq", "Iterable", "AbstractIterable"];
+    let Some(base) = library_base(v, COLLECTIONS) else {
+        return Ok(None);
+    };
+    let Some(it) = call_user_method(vm, v, "iterator", &[]).transpose()? else {
+        return Ok(None);
+    };
+    let to = if base == "IndexedSeq" {
+        "toVector"
+    } else {
+        "toList"
+    };
+    let items = method_call(vm, it, to.to_string(), Vec::new());
+    Ok((!unwinding()).then_some(items))
 }
 
 /// A STABLE sort of `0..len` under a comparator that may re-enter the VM and
@@ -14404,10 +14575,121 @@ fn b_boxed(vm: &mut VM, argc: u8) -> Value {
             return Value::str(scala_str_vm(vm, &args[0]));
         }
     }
+    if module == "java.System" {
+        return system_member(member, &args).unwrap_or_else(|e| fault(vm, e));
+    }
     match boxed_member(module, member, &args) {
         Ok(v) => v,
         Err(e) => fault(vm, e),
     }
+}
+
+/// A static of `java.lang.System`, and `sys.env` as `sys$env`.
+fn system_member(name: &str, args: &[Value]) -> Result<Value, String> {
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    thread_local! {
+        static START: Instant = Instant::now();
+    }
+    let text = |i: usize| args[i].as_str_cow().into_owned();
+    let or_null = |v: Option<String>| v.map_or(Value::Undef, Value::str);
+    Ok(match (name, args.len()) {
+        // Only differences between two readings mean anything, so the origin is
+        // the first of them.
+        ("nanoTime", 0) => Value::int(START.with(|s| s.elapsed().as_nanos() as i64) + 1),
+        ("currentTimeMillis", 0) => Value::int(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64),
+        ),
+        ("lineSeparator", 0) => Value::str("\n".to_string()),
+        ("getenv", 1) => or_null(std::env::var(text(0)).ok()),
+        ("sys$env", 0) => new_map(
+            HashRep::Hashed,
+            std::env::vars()
+                .map(|(k, v)| (Value::str(k), Value::str(v)))
+                .collect(),
+        ),
+        ("getProperty", 1 | 2) => {
+            let v = system_property(&text(0))?;
+            match (v, args.get(1)) {
+                (None, Some(default)) => default.clone(),
+                (v, _) => or_null(v),
+            }
+        }
+        ("arraycopy", 5) => array_copy(args)?,
+        _ => {
+            return Err(format!(
+                "scalars: value {name} is not a member of object System"
+            ))
+        }
+    })
+}
+
+/// The value of a JVM system property this runtime can answer for. A property
+/// describing the JVM itself has no value here, which is an error rather than
+/// the `null` of a key nobody set.
+fn system_property(key: &str) -> Result<Option<String>, String> {
+    Ok(match key {
+        "line.separator" => Some("\n".to_string()),
+        "file.separator" => Some("/".to_string()),
+        "path.separator" => Some(":".to_string()),
+        "user.dir" => std::env::current_dir()
+            .ok()
+            .map(|d| d.display().to_string()),
+        "user.home" => std::env::var("HOME").ok(),
+        "user.name" => std::env::var("USER").ok(),
+        k if k.starts_with("java.") || k.starts_with("os.") || k.starts_with("scala.") => {
+            return Err(format!("scalars: system property {key} is not modeled"))
+        }
+        _ => None,
+    })
+}
+
+/// `System.arraycopy(src, srcPos, dst, dstPos, n)`. The elements are read before
+/// any is written, which is what the JDK promises when both are one array.
+fn array_copy(args: &[Value]) -> Result<Value, String> {
+    let (src, dst) = (&args[0], &args[2]);
+    let (from, to, n) = (args[1].to_int(), args[3].to_int(), args[4].to_int());
+    let (Some(source), Some(target)) = (as_seq(src), as_seq(dst)) else {
+        return Err("scalars: java.lang.NullPointerException".to_string());
+    };
+    let elem = match source.first().or_else(|| target.first()) {
+        Some(Value::Int(_)) => "int",
+        Some(Value::Float(_)) => "double",
+        Some(Value::Bool(_)) => "boolean",
+        Some(v) if as_char(v).is_some() => "char",
+        _ => "object array",
+    };
+    let bounds = |what: String, len: usize| {
+        Err(format!(
+            "scalars: java.lang.ArrayIndexOutOfBoundsException: arraycopy: {what} out of bounds for {elem}[{len}]"
+        ))
+    };
+    if n < 0 {
+        return Err(format!(
+            "scalars: java.lang.ArrayIndexOutOfBoundsException: arraycopy: length {n} is negative"
+        ));
+    }
+    for (what, pos, len) in [
+        ("source", from, source.len()),
+        ("destination", to, target.len()),
+    ] {
+        if pos < 0 {
+            return bounds(format!("{what} index {pos}"), len);
+        }
+        if pos + n > len as i64 {
+            return bounds(format!("last {what} index {}", pos + n), len);
+        }
+    }
+    let (from, to, n) = (from as usize, to as usize, n as usize);
+    if let Value::Obj(id) = dst {
+        HEAP.with(|h| {
+            if let Some(HeapVal::Seq(_, xs)) = h.borrow_mut().get_mut(*id as usize) {
+                xs[to..to + n].clone_from_slice(&source[from..from + n]);
+            }
+        });
+    }
+    Ok(unit_value())
 }
 
 /// `java.lang.NumberFormatException`'s message, which quotes the input.
@@ -18720,6 +19002,9 @@ fn user_tostring_present(vm: &VM) -> bool {
 /// entry point for the call sites that hold a `&mut VM`; [`scala_str`] stays as
 /// the rendering for those that do not (see its callers).
 pub fn scala_str_vm(vm: &mut VM, v: &Value) -> String {
+    if let Some(s) = user_collection_str(vm, v) {
+        return s;
+    }
     if !user_tostring_present(vm) {
         return scala_str(v);
     }
@@ -18732,6 +19017,22 @@ pub fn scala_str_vm(vm: &mut VM, v: &Value) -> String {
         Value::Obj(_) => obj_to_string_vm(vm, v),
         other => scala_str(other),
     }
+}
+
+/// The `toString` an instance of a user class inherits from the library
+/// collection type it extends: `Iterable(1, 2)`, `<iterator>`. `None` when the
+/// class overrides it or extends none.
+fn user_collection_str(vm: &mut VM, v: &Value) -> Option<String> {
+    let base = library_base(v, &["Iterator", "IndexedSeq", "Seq", "Iterable"])?;
+    let class = with_obj(v, |o| Arc::clone(&o.class))?;
+    if user_method_entry(vm, &class, "toString", 0).is_some() {
+        return None;
+    }
+    if base == "Iterator" {
+        return Some("<iterator>".to_string());
+    }
+    let items = as_seq(&user_collection(vm, v).ok()??)?;
+    Some(format!("{base}({})", join_vm(vm, &items, ", ")))
 }
 
 /// `sep`-join the vm-aware rendering of each of `items`.
@@ -19747,6 +20048,20 @@ fn lazy_force(vm: &mut VM, list: &Value, k: usize) -> Result<Vec<Value>, String>
                 l.forced.push(v.clone());
                 set_lazy(list, l);
             }
+            LazySrc::User { it } => {
+                let next = match call_user_method(vm, &it, "hasNext", &[]).transpose()? {
+                    Some(more) if truthy(&more) => {
+                        call_user_method(vm, &it, "next", &[]).transpose()?
+                    }
+                    _ => None,
+                };
+                let mut l2 = as_lazy(list).unwrap_or(l);
+                match next {
+                    Some(v) => l2.forced.push(v),
+                    None => l2.done = true,
+                }
+                set_lazy(list, l2);
+            }
             LazySrc::Unfold { state, f } => {
                 let step = invoke_closure(vm, &f, std::slice::from_ref(&state))?;
                 let mut l2 = as_lazy(list).unwrap_or(l);
@@ -20095,6 +20410,9 @@ enum LazySrc {
     Iter { seed: Value, f: Value },
     /// `LazyList.continually(v)` — the same element forever.
     Rep { v: Value },
+    /// A user `class C extends Iterator[A]`, advanced by its own `hasNext` and
+    /// `next()`.
+    User { it: Value },
     /// `unfold(init)(f)` — `f(state)` answers `Some((element, next state))` or
     /// `None` to stop.
     Unfold { state: Value, f: Value },
