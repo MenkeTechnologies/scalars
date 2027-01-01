@@ -21,6 +21,8 @@ pub struct Capture {
     pub ty: Option<String>,
     /// The field holds the binding's heap CELL: a `var` both sides write.
     pub by_ref: bool,
+    /// A `using` parameter of the `def` around the class: a given in its body.
+    pub given: bool,
 }
 
 /// One implicit conversion: the type it converts FROM, the type it converts TO,
@@ -92,6 +94,10 @@ pub struct Program {
     /// this only after every member and stdlib rule has missed, and only with a
     /// receiver whose static type it can name.
     pub extensions: Vec<(String, String, String)>,
+    /// The extension methods that are members of a trait, class or given.
+    pub member_extensions: Vec<MemberExtension>,
+    /// The type parameters of each class and trait, by name.
+    pub class_tparams: HashMap<String, Vec<String>>,
     /// The names of the `implicit class`es, whose methods are also registered
     /// as [`Self::extensions`]. Their own `responds` set is not a member a
     /// receiver can have: nothing is an instance of one but its own `new`.
@@ -138,6 +144,21 @@ pub struct Program {
     /// The enclosing types, outermost first, of each function hoisted out of an
     /// `object` body: an extension method reads the object's members bare.
     pub func_owners: HashMap<String, Vec<String>>,
+}
+
+/// An extension method declared as a member of a type class or an instance of
+/// one: `trait Show[A] { extension (a: A) def shown: String }`. It is also a
+/// method of `owner` taking the receiver first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemberExtension {
+    pub owner: String,
+    /// `owner`'s type parameters, which `recv_ty` may mention.
+    pub owner_tparams: Vec<String>,
+    pub name: String,
+    /// The receiver's declared type.
+    pub recv_ty: String,
+    /// The extension clause's own type parameters.
+    pub tparams: Vec<String>,
 }
 
 /// The implicit clause of a primary constructor: `class B[T](x: T)(implicit o:

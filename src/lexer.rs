@@ -1005,7 +1005,7 @@ fn opens_region(kind: &Tok, head: Option<&Tok>) -> bool {
         Tok::Ident(w) => matches!(w.as_str(), "then" | "do" | "yield"),
         Tok::Colon => match head {
             Some(Tok::Object | Tok::Case) => true,
-            Some(Tok::Ident(w)) => matches!(w.as_str(), "class" | "trait" | "enum"),
+            Some(Tok::Ident(w)) => matches!(w.as_str(), "class" | "trait" | "enum" | "given"),
             _ => false,
         },
         // `extension (x: T)` with its methods on the deeper lines below.

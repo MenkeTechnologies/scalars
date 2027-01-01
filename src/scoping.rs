@@ -99,6 +99,8 @@ struct Cap {
     field: String,
     kind: Kind,
     ty: Option<String>,
+    /// See [`Bind::given`].
+    given: bool,
 }
 
 #[derive(Clone)]
@@ -106,6 +108,8 @@ struct Bind {
     id: u32,
     kind: Kind,
     ty: Option<String>,
+    /// A `using` parameter, which a body may read without naming it.
+    given: bool,
 }
 
 enum Layer {
@@ -371,7 +375,12 @@ impl Pass {
             };
             let depth = self.layers.len();
             let owners = prog.func_owners.get(&name).cloned().unwrap_or_default();
-            if owners.iter().all(|o| !self.class_shapes.contains_key(o)) {
+            // Only an object's `def`s are hoisted, so a name its companion class
+            // shares is the object's.
+            let in_objects = |o: &String| {
+                self.object_shapes.contains_key(o) || !self.class_shapes.contains_key(o)
+            };
+            if owners.iter().all(in_objects) {
                 for o in owners {
                     if self.object_shapes.contains_key(&o) {
                         self.layers.push(Layer::Type(TypeLayer {
@@ -409,6 +418,7 @@ impl Pass {
                     name: cap.field.clone(),
                     ty: cap.ty.clone(),
                     by_ref: cap.kind == Kind::Cell,
+                    given: cap.given,
                 });
             }
             prog.classes.push(c);
@@ -485,6 +495,22 @@ impl Pass {
             for cap in self.caps.get(p).cloned().unwrap_or_default() {
                 self.supply(&cap, None, true)?;
             }
+        }
+        // The `using` parameters of the `def` around a local class are givens in
+        // its body, which need not name them.
+        let mut givens: Vec<(u32, String)> = self
+            .layers
+            .iter()
+            .filter_map(|l| match l {
+                Layer::Block { binds, .. } => Some(binds),
+                Layer::Type(_) => None,
+            })
+            .flat_map(|binds| binds.iter().filter(|(_, b)| b.given))
+            .map(|(name, b)| (b.id, name.clone()))
+            .collect();
+        givens.sort();
+        for (_, name) in givens {
+            self.lookup(&name);
         }
         for nested in self.member_types.get(&c.name).cloned().unwrap_or_default() {
             if self.to_class.contains(&nested) {
@@ -591,6 +617,18 @@ impl Pass {
             .collect();
         let entry = std::mem::replace(&mut self.entry_frame, false);
         self.push_binds(binds);
+        if let Some(Layer::Block { binds, .. }) = self.layers.last_mut() {
+            for (p, _) in f
+                .params
+                .iter()
+                .zip(&f.sig)
+                .filter(|(_, s)| s.implicit_clause)
+            {
+                if let Some(b) = binds.get_mut(p) {
+                    b.given = true;
+                }
+            }
+        }
         self.block(&mut f.body)?;
         self.layers.pop();
         self.entry_frame = entry;
@@ -604,7 +642,16 @@ impl Pass {
         for (name, kind, ty) in names {
             self.next_id += 1;
             let id = self.next_id;
-            binds.insert(name, Bind { id, kind, ty });
+            let given = false;
+            binds.insert(
+                name,
+                Bind {
+                    id,
+                    kind,
+                    ty,
+                    given,
+                },
+            );
         }
         self.layers.push(Layer::Block {
             binds,
@@ -700,6 +747,7 @@ impl Pass {
             field: format!("{class}$this"),
             kind: Kind::Value,
             ty: Some(class.to_string()),
+            given: false,
         }
     }
 
@@ -747,6 +795,7 @@ impl Pass {
                         field: format!("{name}$c{}", b.id),
                         kind: b.kind.clone(),
                         ty: b.ty.clone(),
+                        given: b.given,
                     };
                     return if self.capture(&crossed, &cap) {
                         Hit::Captured(cap)

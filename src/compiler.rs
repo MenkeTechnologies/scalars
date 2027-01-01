@@ -151,6 +151,12 @@ struct Compiler {
     func_type_params: HashMap<String, Vec<String>>,
     /// `extension` declarations — see [`Program::extensions`].
     extensions: Vec<(String, String, String)>,
+    /// See [`Program::member_extensions`].
+    member_extensions: Vec<MemberExtension>,
+    /// See [`Program::class_tparams`].
+    class_tparams: HashMap<String, Vec<String>>,
+    /// Each constructor parameter's declared type, by class.
+    class_param_tys: HashMap<String, Vec<Option<String>>>,
     /// See [`Program::implicit_classes`].
     implicit_classes: HashSet<String>,
     /// See [`Program::cond_givens`].
@@ -513,6 +519,23 @@ pub fn compile(prog: &Program) -> Result<Chunk, String> {
 /// (see `crate::run_chunk_debug`), so hot loops keep their markers.
 pub fn compile_debug(prog: &Program) -> Result<Chunk, String> {
     compile_inner(prog, true)
+}
+
+/// `value.isInstanceOf[ty]`.
+fn is_instance_of(value: &Expr, ty: &str) -> Expr {
+    Expr::Method {
+        recv: Box::new(value.clone()),
+        name: "isInstanceOf".to_string(),
+        args: vec![Expr::Str(ty.to_string())],
+        line: 0,
+    }
+}
+
+/// What an extension call reaches: a hoisted `extension` body, or the method of
+/// a type-class instance.
+enum ExtensionTarget {
+    Def(String),
+    Instance(Expr),
 }
 
 fn compile_inner(prog: &Program, debug: bool) -> Result<Chunk, String> {
@@ -1011,6 +1034,12 @@ fn compile_inner(prog: &Program, debug: bool) -> Result<Chunk, String> {
         implicits: prog.implicits.clone(),
         implicit_floor: 0,
         extensions: prog.extensions.clone(),
+        member_extensions: prog.member_extensions.clone(),
+        class_tparams: prog.class_tparams.clone(),
+        class_param_tys: classes
+            .iter()
+            .map(|c| (c.name.clone(), c.param_tys.clone()))
+            .collect(),
         implicit_classes: prog.implicit_classes.iter().cloned().collect(),
         cond_givens: prog.cond_givens.clone(),
         ctor_implicits: prog.ctor_implicits.clone(),
@@ -2250,7 +2279,9 @@ impl Compiler {
                 fields.contains(n)
                     || self.class_defines_method(&cname, n)
                     || matches!(n.as_str(), "getClass" | "toString" | "hashCode")
-            });
+            }) || self.implicits[self.implicit_floor..]
+                .iter()
+                .any(|(n, _)| fields.contains(n));
             if uses_this
                 && self
                     .scope
@@ -2259,17 +2290,6 @@ impl Compiler {
                 && !captures.iter().any(|c| c == "this")
             {
                 captures.push("this".to_string());
-            }
-        }
-
-        // The enclosing `def`'s own `using` parameters are frame slots, and a
-        // given the body resolves (a `summon`, or an implicit argument the body
-        // supplies to a call) is a read of one — captured like any free name.
-        if let Some(scope) = self.scope.as_ref() {
-            for (n, _) in &self.implicits {
-                if scope.slots.contains_key(n) && !captures.contains(n) {
-                    captures.push(n.clone());
-                }
             }
         }
 
@@ -3097,6 +3117,7 @@ impl Compiler {
         let owners: Vec<&String> = self.classes.keys().chain(self.objects.keys()).collect();
         match self.static_type_name(recv) {
             Some(t) => {
+                let t = base_type(&t);
                 let meta = self.classes.get(&t)?;
                 std::iter::once(&t)
                     .chain(meta.supers.iter())
@@ -3999,7 +4020,13 @@ impl Compiler {
         if self.extensions.is_empty() {
             return None;
         }
-        let ty = self.static_type_name(recv)?;
+        let full = self.static_type_name(recv)?;
+        let ty = base_type(&full);
+        // Whether a library collection has the member is known at run time (see
+        // [`Compiler::extension_by_runtime_type`]).
+        if full.contains('[') && !self.classes.contains_key(&ty) {
+            return None;
+        }
         // A real member wins over an extension — a user class's, or one of the
         // receiver class's own (`String.length`, `Int.toLong`; not the
         // `StringOps`/`RichInt` enrichments, which an extension shadows).
@@ -4015,6 +4042,233 @@ impl Compiler {
             .iter()
             .find(|(rt, m, _)| m == name && base_type(rt) == ty)
             .map(|(_, _, f)| f.clone())
+    }
+
+    /// The type-class instances whose MEMBER extension `name` a receiver of
+    /// unknown static type may select, each with the runtime type that selects
+    /// it. A body's own `using` instance comes first and takes any receiver.
+    fn instance_extensions(&self, name: &str) -> Vec<(String, ExtensionTarget)> {
+        let mut out = Vec::new();
+        for ext in self.member_extensions.iter().filter(|e| e.name == name) {
+            if let Some((this, own)) = self.enclosing_declaration(ext) {
+                let recv = base_type(&own.recv_ty);
+                if !own.tparams.contains(&recv) && !own.owner_tparams.contains(&recv) {
+                    out.push((recv, ExtensionTarget::Instance(this)));
+                }
+            }
+            for (i, (given, ty)) in self.implicits.iter().enumerate().rev() {
+                let Some(args) = self.instance_type_args(ty, &ext.owner) else {
+                    continue;
+                };
+                let subst: Vec<(String, String)> =
+                    ext.owner_tparams.iter().cloned().zip(args).collect();
+                let recv = base_type(&substitute_type(&ext.recv_ty, &subst));
+                let any = i >= self.implicit_floor || ext.tparams.contains(&recv);
+                let test = if any { "Any".to_string() } else { recv };
+                let target = ExtensionTarget::Instance(implicit_ref(given, 0));
+                out.push((test, target));
+                if i >= self.implicit_floor {
+                    return out;
+                }
+            }
+            // `given [S]: Monad[State[S]]` needs no instance, so one serves
+            // whatever its type parameters stand for.
+            for given in self.cond_givens.iter().filter(|g| g.needs.is_empty()) {
+                let Some(args) = self.instance_type_args(&given.result, &ext.owner) else {
+                    continue;
+                };
+                let subst: Vec<(String, String)> =
+                    ext.owner_tparams.iter().cloned().zip(args).collect();
+                let recv = base_type(&substitute_type(&ext.recv_ty, &subst));
+                let test = match given.tparams.contains(&recv) || ext.tparams.contains(&recv) {
+                    true => "Any".to_string(),
+                    false => recv,
+                };
+                out.push((
+                    test,
+                    ExtensionTarget::Instance(given_instance(given, Vec::new(), 0)),
+                ));
+            }
+        }
+        out
+    }
+
+    /// The type arguments `ty` gives the class `owner`, when it names `owner`
+    /// or a class extending it.
+    fn instance_type_args(&self, ty: &str, owner: &str) -> Option<Vec<String>> {
+        let ty = normalize_type(ty);
+        let ty = match base_type(&ty) == owner {
+            true => ty,
+            false => self.as_supertype(&ty, owner)?,
+        };
+        let args = ty.split_once('[').map(|(_, a)| a.strip_suffix(']'));
+        Some(match args.flatten() {
+            Some(args) => split_type_args(args)
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            None => Vec::new(),
+        })
+    }
+
+    /// `recv.name(args)` where `name` is an extension method that is a MEMBER
+    /// of a type class (see [`MemberExtension`]): the call `inst.name(recv,
+    /// args)` on the instance in the implicit scope for the receiver's static
+    /// type, or on `this` inside the type class and its instances. `None` when
+    /// the receiver has the member itself, or no instance is found.
+    fn typeclass_extension(
+        &self,
+        recv: &Expr,
+        name: &str,
+        args: &[Expr],
+        line: u32,
+    ) -> Option<Expr> {
+        if !self.member_extensions.iter().any(|e| e.name == name) || self.is_instance(recv, name) {
+            return None;
+        }
+        let ty = self.static_type_name(recv).map(|t| normalize_type(&t));
+        if let Some(t) = &ty {
+            let base = base_type(t);
+            let member = self
+                .classes
+                .get(&base)
+                .is_some_and(|m| m.responds.contains(name))
+                || crate::host::own_member_of(&base, name) == Some(true);
+            if member {
+                return None;
+            }
+        }
+        let on = |instance: Expr| {
+            let mut full = vec![recv.clone()];
+            full.extend_from_slice(args);
+            Some(Expr::Method {
+                recv: Box::new(instance),
+                name: name.to_string(),
+                args: full,
+                line,
+            })
+        };
+        for ext in self.member_extensions.iter().filter(|e| e.name == name) {
+            if let Some(this) = self.enclosing_instance(ext, ty.as_deref()) {
+                return on(this);
+            }
+            let Some(t) = &ty else { continue };
+            let vars: Vec<String> = ext
+                .owner_tparams
+                .iter()
+                .chain(&ext.tparams)
+                .cloned()
+                .collect();
+            let recv_ty = normalize_type(&ext.recv_ty);
+            let mut subst = Vec::new();
+            // A class whose type arguments could not be named still names the
+            // constructor (`Id` for the `F` of `F[A]`).
+            if !unify_type(&recv_ty, t, &vars, &mut subst)
+                && !unify_type(&base_type(&recv_ty), t, &vars, &mut subst)
+            {
+                continue;
+            }
+            let wanted = match ext.owner_tparams.as_slice() {
+                [] => ext.owner.clone(),
+                tps => substitute_type(&format!("{}[{}]", ext.owner, tps.join(",")), &subst),
+            };
+            if let Ok(instance) = self.resolve_implicit(&wanted, line) {
+                return on(instance);
+            }
+        }
+        None
+    }
+
+    /// Whether `recv` is itself an instance of a type class declaring the
+    /// extension `name`, so that `recv.name(x)` is the method it already spells.
+    fn is_instance(&self, recv: &Expr, name: &str) -> bool {
+        let declares = |ty: &str| self.declares_extension(ty, name);
+        let given = match recv {
+            Expr::Var(this) if this == "this" => {
+                return self
+                    .current_class
+                    .as_ref()
+                    .is_some_and(|(c, _)| self.extends_any(c, name));
+            }
+            Expr::New { name: class, .. } | Expr::Call { name: class, .. } => {
+                return self
+                    .cond_givens
+                    .iter()
+                    .any(|g| g.name == *class && declares(&g.result));
+            }
+            Expr::Var(n) if self.objects.contains_key(n) => {
+                return self.objects[n].methods.contains(name);
+            }
+            Expr::Var(n) => n.clone(),
+            Expr::Method { recv, name, .. } => match recv.as_ref() {
+                Expr::Var(o) => format!("{o}.{name}"),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        self.implicits
+            .iter()
+            .any(|(n, ty)| *n == given && declares(ty))
+    }
+
+    /// Whether an instance of type `ty` declares the extension `name`.
+    fn declares_extension(&self, ty: &str, name: &str) -> bool {
+        self.member_extensions
+            .iter()
+            .any(|e| e.name == name && self.instance_type_args(ty, &e.owner).is_some())
+    }
+
+    /// Whether `class` is, or extends, a type declaring the extension `name`.
+    fn extends_any(&self, class: &str, name: &str) -> bool {
+        self.member_extensions.iter().any(|e| {
+            e.name == name
+                && (e.owner == class
+                    || self
+                        .classes
+                        .get(class)
+                        .is_some_and(|m| m.supers.contains(&e.owner)))
+        })
+    }
+
+    /// `this`, when the body being compiled belongs to `ext`'s type class or an
+    /// instance of it and a receiver of static type `ty` is one its own
+    /// extension takes. An unknown receiver type is taken for it unless the body
+    /// has a `using` instance that would supply the method instead.
+    fn enclosing_instance(&self, ext: &MemberExtension, ty: Option<&str>) -> Option<Expr> {
+        let (this, own) = self.enclosing_declaration(ext)?;
+        let takes = match ty {
+            Some(t) => {
+                let recv = normalize_type(&own.recv_ty);
+                unify_type(&recv, t, &own.tparams, &mut Vec::new())
+            }
+            None => !self.implicits[self.implicit_floor..]
+                .iter()
+                .any(|(_, t)| self.declares_extension(t, &ext.name)),
+        };
+        takes.then_some(this)
+    }
+
+    /// The instance whose body is being compiled, when it is one of `ext`'s type
+    /// class, and the extension as it declares it: its own redeclaration, or the
+    /// type class's.
+    fn enclosing_declaration<'a>(
+        &'a self,
+        ext: &'a MemberExtension,
+    ) -> Option<(Expr, &'a MemberExtension)> {
+        let (this, class, supers) = match (&self.current_class, &self.current_object) {
+            (Some((c, _)), _) => ("this", c, &self.classes.get(c)?.supers),
+            (None, Some(o)) => (o.as_str(), o, &self.objects.get(o)?.supers),
+            _ => return None,
+        };
+        if *class != ext.owner && !supers.contains(&ext.owner) {
+            return None;
+        }
+        let own = self
+            .member_extensions
+            .iter()
+            .find(|e| e.owner == *class && e.name == ext.name)
+            .unwrap_or(ext);
+        Some((Expr::Var(this.to_string()), own))
     }
 
     /// An extension call whose receiver's static type this frontend cannot name
@@ -4038,22 +4292,29 @@ impl Compiler {
         args: &[Expr],
         line: u32,
     ) -> Option<Expr> {
-        let candidates: Vec<(String, String)> = self
+        let mut candidates: Vec<(String, ExtensionTarget)> = self
             .extensions
             .iter()
             .filter(|(_, m, _)| m == name)
-            .map(|(rt, _, f)| (rt.clone(), f.clone()))
+            .map(|(rt, _, f)| (rt.clone(), ExtensionTarget::Def(f.clone())))
             .collect();
+        candidates.extend(self.instance_extensions(name));
         // The fallback member call this builds re-enters here with the
         // temporary as its receiver, and must stay a member call.
         let reentry = matches!(recv, Expr::Var(v) if v.starts_with(" ext_recv_"));
         if candidates.is_empty()
             || reentry
-            || self
-                .classes
-                .iter()
-                .any(|(n, c)| !self.implicit_classes.contains(n) && c.responds.contains(name))
-            || self.objects.values().any(|o| o.methods.contains(name))
+            || self.is_instance(recv, name)
+            || self.classes.iter().any(|(n, c)| {
+                !self.implicit_classes.contains(n)
+                    && c.responds.contains(name)
+                    && !self.extends_any(n, name)
+            })
+            || self.objects.iter().any(|(n, o)| {
+                o.methods.contains(name)
+                    && !self.extends_any(n, name)
+                    && !o.supers.iter().any(|s| self.extends_any(s, name))
+            })
         {
             return None;
         }
@@ -4079,7 +4340,10 @@ impl Compiler {
         // candidate that takes an argument BY NAME cannot be given a bound
         // value, so there member existence is decided from the receiver's CLASS
         // (`HAS_MEMBER`) and the arguments are evaluated only by the call taken.
-        let by_name = candidates.iter().any(|(_, f)| {
+        let by_name = candidates.iter().any(|(_, target)| {
+            let ExtensionTarget::Def(f) = target else {
+                return false;
+            };
             self.func_sig
                 .get(f)
                 .is_some_and(|(_, sig, _)| sig.iter().skip(1).any(|p| p.by_name))
@@ -4104,34 +4368,7 @@ impl Compiler {
             args: args.clone(),
             line,
         };
-        let chain = candidates.iter().rev().fold(member, |els, (rt, f)| {
-            let mut full = vec![r.clone()];
-            full.extend_from_slice(&args);
-            // The implicit clause is resolved against the receiver as written,
-            // whose static type the temporary does not carry.
-            let written: Vec<Expr> = std::iter::once(recv).chain(&args).cloned().collect();
-            if let Some(filled) = self.implicit_args(f, &written) {
-                full.extend_from_slice(&filled[written.len()..]);
-            }
-            let call = Expr::Call {
-                name: f.clone(),
-                args: full,
-                line,
-            };
-            if rt == "Any" {
-                return call;
-            }
-            Expr::If {
-                cond: Box::new(Expr::Method {
-                    recv: Box::new(r.clone()),
-                    name: "isInstanceOf".to_string(),
-                    args: vec![Expr::Str(rt.clone())],
-                    line,
-                }),
-                then: Box::new(call),
-                els: Some(Box::new(els)),
-            }
-        });
+        let chain = self.extension_chain(&candidates, (recv, &r), name, &args, member);
         if !probe {
             let member = Expr::Method {
                 recv: Box::new(r.clone()),
@@ -4177,6 +4414,162 @@ impl Compiler {
             }),
         });
         Some(Expr::Block(stmts))
+    }
+
+    /// The candidate whose receiver type `bound` is an instance of at run time,
+    /// applied to it; `otherwise` when none is. `written` is the receiver as the
+    /// program spells it, which `bound` holds the value of.
+    fn extension_chain(
+        &self,
+        candidates: &[(String, ExtensionTarget)],
+        (written, bound): (&Expr, &Expr),
+        name: &str,
+        args: &[Expr],
+        otherwise: Expr,
+    ) -> Expr {
+        let line = 0;
+        candidates
+            .iter()
+            .rev()
+            .fold(otherwise, |els, (rt, target)| {
+                let mut full = vec![bound.clone()];
+                full.extend_from_slice(args);
+                let call = match target {
+                    ExtensionTarget::Def(f) => {
+                        // The implicit clause is resolved against the receiver as
+                        // written, whose static type the temporary does not carry.
+                        let written: Vec<Expr> =
+                            std::iter::once(written).chain(args).cloned().collect();
+                        if let Some(filled) = self.implicit_args(f, &written) {
+                            full.extend_from_slice(&filled[written.len()..]);
+                        }
+                        Expr::Call {
+                            name: f.clone(),
+                            args: full,
+                            line,
+                        }
+                    }
+                    ExtensionTarget::Instance(instance) => Expr::Method {
+                        recv: Box::new(instance.clone()),
+                        name: name.to_string(),
+                        args: full,
+                        line,
+                    },
+                };
+                if rt == "Any" {
+                    return call;
+                }
+                Expr::If {
+                    cond: Box::new(is_instance_of(bound, rt)),
+                    then: Box::new(call),
+                    els: Some(Box::new(els)),
+                }
+            })
+    }
+
+    /// `a + b` where `+` is an extension method: the call on the extension (or
+    /// the type-class instance) `a`'s static type selects, or a run-time choice
+    /// among them when that type is unknown (`vs.reduce(_ + _)`). `None` when no
+    /// extension of the name could apply.
+    fn extension_operator(&mut self, op: BinOp, lhs: &Expr, rhs: &Expr) -> Option<Expr> {
+        let sym = user_operator_name(op);
+        let declared = self.extensions.iter().any(|(_, m, _)| m == sym)
+            || self.member_extensions.iter().any(|e| e.name == sym);
+        // The temporaries an operator already dispatched on is re-lowered over.
+        let settled =
+            matches!(lhs, Expr::Var(n) if n.starts_with(" uop_") || n.starts_with(" ext_"));
+        if sym.is_empty() || !declared || settled || self.num_ty(lhs) != NumTy::Unknown {
+            return None;
+        }
+        let static_ty = self.static_type_name(lhs);
+        if static_ty.is_some() {
+            if let Some(e) = self.typeclass_extension(lhs, sym, std::slice::from_ref(rhs), 0) {
+                return Some(e);
+            }
+            if let Some(f) = self.extension_for(lhs, sym) {
+                return Some(Expr::Call {
+                    name: f,
+                    args: vec![lhs.clone(), rhs.clone()],
+                    line: 0,
+                });
+            }
+        }
+        let own = static_ty.as_deref().map(base_type).is_some_and(|t| {
+            crate::host::own_member_of(&t, sym) == Some(true)
+                || self
+                    .classes
+                    .get(&t)
+                    .is_some_and(|m| m.responds.contains(sym))
+        });
+        if own || yields_strings(lhs) {
+            return None;
+        }
+        let mut candidates: Vec<(String, ExtensionTarget)> = self
+            .extensions
+            .iter()
+            .filter(|(_, m, _)| m == sym)
+            .map(|(rt, _, f)| (rt.clone(), ExtensionTarget::Def(f.clone())))
+            .collect();
+        candidates.extend(self.instance_extensions(sym));
+        if let Some(this) = self.enclosing_declarer(sym) {
+            candidates.push(("Any".to_string(), ExtensionTarget::Instance(this)));
+        }
+        // A member wins over an extension.
+        candidates.retain(|(rt, _)| {
+            let own = self
+                .classes
+                .get(rt)
+                .is_some_and(|m| m.responds.contains(sym));
+            !own && crate::host::own_member_of(rt, sym) != Some(true)
+        });
+        if candidates.is_empty() {
+            return None;
+        }
+        self.ext_counter += 1;
+        let (l, r) = (
+            format!(" ext_l_{}", self.ext_counter),
+            format!(" ext_r_{}", self.ext_counter),
+        );
+        let (lv, rv) = (Expr::Var(l.clone()), Expr::Var(r.clone()));
+        let native = Expr::Binary {
+            op,
+            lhs: Box::new(lv.clone()),
+            rhs: Box::new(rv.clone()),
+        };
+        let any = candidates.iter().any(|(rt, _)| rt == "Any");
+        let chain = self.extension_chain(&candidates, (lhs, &lv), sym, &[rv], native.clone());
+        // The value classes declare the operators themselves, whatever instance
+        // an enclosing type class offers.
+        let chain = match any {
+            true => Expr::If {
+                cond: Box::new(is_instance_of(&lv, "(Int|Long|Double|Float|Char|String)")),
+                then: Box::new(native),
+                els: Some(Box::new(chain)),
+            },
+            false => chain,
+        };
+        let stmt = |kind| Stmt { line: 0, kind };
+        let bind = |name: String, init: &Expr| {
+            stmt(StmtKind::Local {
+                is_val: true,
+                is_lazy: false,
+                ty: None,
+                name,
+                init: Some(init.clone()),
+            })
+        };
+        Some(Expr::Block(vec![
+            bind(l, lhs),
+            bind(r, rhs),
+            stmt(StmtKind::Expr(chain)),
+        ]))
+    }
+
+    /// The instance whose body is being compiled, when its type declares the
+    /// extension `name`.
+    fn enclosing_declarer(&self, name: &str) -> Option<Expr> {
+        let mut exts = self.member_extensions.iter().filter(|e| e.name == name);
+        exts.find_map(|ext| self.enclosing_instance(ext, None))
     }
 
     /// The qualified expression an imported bare name stands for, when the name
@@ -5787,17 +6180,7 @@ impl Compiler {
                     .or_else(|| self.conditional_instance(&want, line, depth + 1))?;
                 args.push(arg);
             }
-            let name = cg.name.clone();
-            return Some(match name.split_once('.') {
-                Some((owner, m)) if cg.is_def => Expr::Method {
-                    recv: Box::new(Expr::Var(owner.to_string())),
-                    name: m.to_string(),
-                    args,
-                    line,
-                },
-                _ if cg.is_def => Expr::Call { name, args, line },
-                _ => Expr::New { name, args, line },
-            });
+            return Some(given_instance(cg, args, line));
         }
         None
     }
@@ -5892,16 +6275,22 @@ impl Compiler {
                 }
             }
         }
-        if let Some(cls) = self.class_of(e) {
-            return Some(cls);
-        }
-        if let Some(t) = self.typed_call_result(e) {
-            return Some(t);
-        }
         if let Expr::Var(n) = e {
             if let Some(t) = self.widths.get(n).and_then(|w| w.ty.clone()) {
                 return Some(t);
             }
+        }
+        if let Some(t) = self.typed_call_result(e) {
+            return Some(t);
+        }
+        if let Some(t) = self.constructed_type(e) {
+            return Some(t);
+        }
+        if let Some(t) = self.declared_result(e) {
+            return Some(t);
+        }
+        if let Some(cls) = self.class_of(e) {
+            return Some(cls);
         }
         if let Some(t) = self.method_result_type(e) {
             return Some(t);
@@ -5991,6 +6380,84 @@ impl Compiler {
             }
             .to_string(),
         )
+    }
+
+    /// The applied type of a generic class's construction, its type arguments
+    /// inferred from the constructor's: `Id(5)` is an `Id[Int]`.
+    fn constructed_type(&self, e: &Expr) -> Option<String> {
+        let (Expr::New { name, args, .. } | Expr::Call { name, args, .. }) = e else {
+            return None;
+        };
+        let constructs =
+            matches!(e, Expr::New { .. }) || self.classes.get(name).is_some_and(|m| m.is_case);
+        let tparams = self.class_tparams.get(name).filter(|t| !t.is_empty())?;
+        if !constructs {
+            return None;
+        }
+        let mut subst = Vec::new();
+        for (ty, arg) in self.class_param_tys.get(name)?.iter().zip(args) {
+            if let (Some(ty), Some(actual)) = (ty, self.static_type_name(arg)) {
+                unify_type(
+                    &normalize_type(ty),
+                    &normalize_type(&actual),
+                    tparams,
+                    &mut subst,
+                );
+            }
+        }
+        let bound = |p: &String| subst.iter().find(|(v, _)| v == p).map(|(_, t)| t.as_str());
+        let targs: Option<Vec<&str>> = tparams.iter().map(bound).collect();
+        Some(format!("{name}[{}]", targs?.join(",")))
+    }
+
+    /// The declared result type of a call on a member of the program — a bare
+    /// call on a sibling, or a selection from a receiver whose class is known —
+    /// seen from the receiver's type arguments.
+    fn declared_result(&self, e: &Expr) -> Option<String> {
+        let (key, recv_ty) = match e {
+            Expr::Call { name, .. } if !self.func_sig.contains_key(name) => {
+                (self.sibling_key(name)?, None)
+            }
+            Expr::Method { recv, name, .. } => {
+                let key = self.member_call_key(recv, name, false)?;
+                let ty = match recv.as_ref() {
+                    Expr::Var(o) if self.objects.contains_key(o) => None,
+                    _ => self.static_type_name(recv),
+                };
+                (key, ty)
+            }
+            _ => return None,
+        };
+        // An override may leave its type to be inferred from what it overrides.
+        let (named, method) = key.rsplit_once('$')?;
+        let supers = match self.classes.get(named) {
+            Some(c) => &c.supers,
+            None => &self.objects.get(named)?.supers,
+        };
+        let (owner, ret) = std::iter::once(named)
+            .chain(supers.iter().map(String::as_str))
+            .find_map(|o| Some((o, self.func_ret_ty.get(&method_sub_name(o, method))?)))?;
+        // A method's own type parameter stands for a type its arguments decide.
+        let own = self.func_type_params.get(&key)?;
+        let words = type_words(ret);
+        if words.iter().any(|w| own.contains(w)) {
+            return None;
+        }
+        let Some(tparams) = self.class_tparams.get(owner).filter(|t| !t.is_empty()) else {
+            return Some(normalize_type(ret));
+        };
+        if !words.iter().any(|w| tparams.contains(w)) {
+            return Some(normalize_type(ret));
+        }
+        match recv_ty {
+            None => (owner == named).then(|| normalize_type(ret)),
+            Some(ty) => {
+                let args = self.instance_type_args(&ty, owner)?;
+                let subst: Vec<_> = tparams.iter().cloned().zip(args).collect();
+                (subst.len() == tparams.len())
+                    .then(|| substitute_type(&normalize_type(ret), &subst))
+            }
+        }
     }
 
     /// The error scalac reports for a `java.util.Arrays` member whose array
@@ -6097,6 +6564,11 @@ impl Compiler {
             return None;
         };
         let rt = normalize_type(&self.static_type_name(recv)?);
+        if args.is_empty() {
+            if let Some(t) = self.component_type(&rt, name) {
+                return Some(t);
+            }
+        }
         let (head, targs) = rt.split_once('[')?;
         let parts = split_type_args(targs.strip_suffix(']')?);
         let [elem] = parts.as_slice() else {
@@ -6141,6 +6613,36 @@ impl Compiler {
         })
     }
 
+    /// The declared type of the component `name` of a value of type `ty`: a
+    /// tuple's `_1`, or a field the constructor of a class of the program
+    /// declares, seen from `ty`'s type arguments.
+    fn component_type(&self, ty: &str, name: &str) -> Option<String> {
+        if let Some(parts) = ty.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+            let parts = split_type_args(parts);
+            let at: usize = name.strip_prefix('_')?.parse().ok()?;
+            let part = parts.get(at.checked_sub(1)?);
+            return part.filter(|_| parts.len() > 1).map(|t| t.to_string());
+        }
+        let class = base_type(ty);
+        let meta = self.classes.get(&class)?;
+        let at = meta.field_names[..meta.arity]
+            .iter()
+            .position(|f| f == name)?;
+        let declared = self.class_param_tys.get(&class)?.get(at)?.as_deref()?;
+        let declared = normalize_type(declared);
+        let tparams = self
+            .class_tparams
+            .get(&class)
+            .map_or(&[][..], Vec::as_slice);
+        let args = self.instance_type_args(ty, &class)?;
+        let open = type_words(&declared).iter().any(|w| tparams.contains(w));
+        if open && args.len() != tparams.len() {
+            return None;
+        }
+        let subst: Vec<_> = tparams.iter().cloned().zip(args).collect();
+        Some(substitute_type(&declared, &subst))
+    }
+
     /// Whether any implicit this call needs is AMBIGUOUS, and its message.
     ///
     /// Separated from [`Compiler::implicit_args`] because the two failures are
@@ -6178,12 +6680,21 @@ impl Compiler {
         // and would otherwise put the instance where `x` belongs. A position
         // with no default means this is a different call than the one being
         // filled, and it is left to the arity path.
+        // A repeated parameter ends the explicit clause and takes any number of
+        // arguments; a clause written out (`f(1, 2)(using s)`) is already there.
+        let repeated = first.checked_sub(1).filter(|&i| sig[i].vararg);
         if args.len() > first {
-            return None;
+            let needed = sig[visible - 1].ty.as_deref().map(base_type);
+            let last = args.last().and_then(|a| self.static_type_name(a));
+            if repeated.is_none() || last.map(|t| base_type(&t)) == needed {
+                return None;
+            }
         }
         let mut out = args.to_vec();
-        for p in &sig[args.len()..first] {
-            out.push(p.default.clone()?);
+        for (i, p) in sig.iter().enumerate().take(first).skip(args.len()) {
+            if repeated != Some(i) {
+                out.push(p.default.clone()?);
+            }
         }
         let subst = self.infer_type_args(name, args);
         for p in &sig[first..visible] {
@@ -6296,6 +6807,7 @@ impl Compiler {
         line: u32,
     ) -> Result<(Vec<Expr>, Vec<usize>), String> {
         let filled = self.implicit_args(name, args);
+        let supplied = filled.is_some();
         let args: &[Expr] = filled.as_deref().unwrap_or(args);
         let Some((params, sig, captured)) = self.func_sig.get(name) else {
             return Ok((args.to_vec(), Vec::new()));
@@ -6346,6 +6858,15 @@ impl Compiler {
         let mut slots: Vec<Option<Expr>> = vec![None; visible];
         let mut rest: Vec<Expr> = Vec::new();
         let mut pos = 0usize;
+        // The implicit clause after a repeated parameter is not more of it.
+        let clause = match (supplied, vararg_at) {
+            (true, Some(at)) => visible - at - 1,
+            _ => 0,
+        };
+        let (written, implicits) = written.split_at(written.len() - clause);
+        for (i, e) in (visible - clause..).zip(implicits) {
+            slots[i] = Some(e.clone());
+        }
         for a in written {
             match a {
                 Expr::NamedArg { name: pn, value } => {
@@ -7254,6 +7775,9 @@ impl Compiler {
         // MEMBER wins — Scala warns that a colliding extension "will never be
         // selected from type C" — so a user class that responds to the name is
         // left to its own dispatch.
+        if let Some(e) = self.typeclass_extension(recv, name, args, line) {
+            return self.expr(&e);
+        }
         if let Some(f) = self.extension_for(recv, name) {
             let mut full = vec![recv.clone()];
             full.extend_from_slice(args);
@@ -8219,7 +8743,7 @@ impl Compiler {
         }
         let class = self.class_of(rhs)?;
         let from = self.static_type_name(lhs)?;
-        if self.classes.contains_key(&from) {
+        if self.classes.contains_key(&base_type(&from)) {
             return None;
         }
         let widens = |to: &str| to == "Double" && matches!(from.as_str(), "Int" | "Long" | "Float");
@@ -8916,8 +9440,12 @@ impl Compiler {
         saved
     }
 
-    /// The constructor's implicit parameters are givens throughout the class.
+    /// The constructor's implicit parameters are givens throughout the class,
+    /// and so are those of the `def` a local class is declared in.
     fn push_ctor_implicits(&mut self, cd: &ClassDecl) {
+        let outer = cd.captures.iter().filter(|c| c.given);
+        let outer = outer.filter_map(|c| Some((c.name.clone(), c.ty.clone()?)));
+        self.implicits.extend(outer);
         if let Some(clause) = self.ctor_implicits.get(&cd.name) {
             let given = cd.params.iter().zip(&clause.param_tys).skip(clause.first);
             let given = given.filter_map(|(p, ty)| Some((p.clone(), ty.clone()?)));
@@ -10862,6 +11390,9 @@ impl Compiler {
         if let Some(e) = self.enriched_operand(op, lhs, rhs) {
             return self.expr(&e);
         }
+        if let Some(e) = self.extension_operator(op, lhs, rhs) {
+            return self.expr(&e);
+        }
         if self.user_operator(op, lhs, rhs)? {
             return Ok(());
         }
@@ -12471,7 +13002,16 @@ fn substitute_type(ty: &str, subst: &[(String, String)]) -> String {
         out.push(ch);
     }
     push_substituted(&mut out, &word, subst);
-    out
+    // `F[A]` with `F` bound to the partially applied `State[Int]`.
+    out.replace("][", ",")
+}
+
+/// The names a type's text mentions.
+fn type_words(ty: &str) -> Vec<String> {
+    ty.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// Append `word`, replaced by its binding when it is a bound type parameter.
@@ -12588,10 +13128,45 @@ fn base_type(ty: &str) -> String {
 }
 
 fn normalize_type(ty: &str) -> String {
-    ty.trim_start_matches("=>")
+    let ty: String = ty
+        .trim_start_matches("=>")
         .chars()
         .filter(|c| !c.is_whitespace())
-        .collect()
+        .collect();
+    match ty.find("[[") {
+        Some(at) => partial_application(&ty, at + 1).unwrap_or(ty),
+        None => ty,
+    }
+}
+
+/// `ty` with the type lambda at `at` written as the constructor it partially
+/// applies: `Monad[[A]=>State[S,A]]` is `Monad[State[S]]`, and `[A]=>List[A]`
+/// is `List`. `None` unless the lambda's parameters are its body's last type
+/// arguments, in order.
+fn partial_application(ty: &str, at: usize) -> Option<String> {
+    let (params, rest) = ty[at + 1..].split_once("]=>")?;
+    let mut depth = 0;
+    let end = rest.find(|c| {
+        depth += match c {
+            '[' | '(' => 1,
+            ']' | ')' => -1,
+            _ => 0,
+        };
+        depth < 0 || (depth == 0 && c == ',')
+    })?;
+    let (body, tail) = rest.split_at(end);
+    let (head, args) = body.strip_suffix(']')?.split_once('[')?;
+    let args = split_type_args(args);
+    let params = split_type_args(params);
+    let fixed = args.len().checked_sub(params.len())?;
+    if args[fixed..] != params[..] {
+        return None;
+    }
+    let applied = match fixed {
+        0 => head.to_string(),
+        _ => format!("{head}[{}]", args[..fixed].join(",")),
+    };
+    Some(format!("{}{applied}{tail}", &ty[..at]))
 }
 
 /// The conversion a value passes through on its way into a position declared
@@ -14322,7 +14897,13 @@ fn unify_type(pattern: &str, ty: &str, vars: &[String], subst: &mut Vec<(String,
             None => (s.to_string(), Vec::new()),
         }
     };
-    let ((ph, pa), (th, ta)) = (split(p), split(t));
+    let ((ph, pa), (mut th, mut ta)) = (split(p), split(t));
+    // `F[A]` against `State[Int, String]` binds `F` to the constructor its
+    // leading arguments make, `State[Int]`.
+    if !pa.is_empty() && pa.len() < ta.len() && vars.contains(&ph) && th != "(" {
+        let fixed: Vec<String> = ta.drain(..ta.len() - pa.len()).collect();
+        th = format!("{th}[{}]", fixed.join(","));
+    }
     // `F[A]` against `List[Int]` binds the constructor: `F` is `List`.
     let head = pa.is_empty() == ta.is_empty()
         && (ph == th || (!pa.is_empty() && unify_type(&ph, &th, vars, subst)));
@@ -14424,6 +15005,21 @@ fn type_witness(ty: &str) -> Option<Expr> {
         "Char" => Expr::Char('a'),
         _ => return None,
     })
+}
+
+/// The instance the conditional given `cg` builds from `args`.
+fn given_instance(cg: &CondGiven, args: Vec<Expr>, line: u32) -> Expr {
+    let name = cg.name.clone();
+    match name.split_once('.') {
+        Some((owner, m)) if cg.is_def => Expr::Method {
+            recv: Box::new(Expr::Var(owner.to_string())),
+            name: m.to_string(),
+            args,
+            line,
+        },
+        _ if cg.is_def => Expr::Call { name, args, line },
+        _ => Expr::New { name, args, line },
+    }
 }
 
 /// The expression that reads an implicit-scope entry: a bare binding (`intM`),

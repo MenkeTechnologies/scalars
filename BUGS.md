@@ -1589,6 +1589,24 @@ reported as parse/compile errors, never silently mis-run.
   clause found nothing (`value show is not a member of Int`). An `implicit
   object` is a given of each parent type it declares.
 
+  An `extension` may be a MEMBER of a type class or of a given (`trait
+  Monoid[A] { extension (x: A) def |+|(y: A): A }`, `trait Monad[F[_]] {
+  extension [A](fa: F[A]) def map…`): it is a method of the instance taking the
+  receiver first, and `x |+| y` calls it on the instance in scope for `x`'s
+  type, on `this` inside the type class, or — where the type of `x` is not
+  nameable — on the instance whose receiver type the value has at run time. A
+  constructor parameter `F[_]` is bound through a type lambda (`given [S]:
+  Monad[[A] =>> State[S, A]]`) when the lambda fixes the leading arguments. An
+  operator extension (`extension (a: V) def +(b: V)`) is chosen the same way
+  for an operand of unknown type (`vs.reduce(_ + _)`). Importing an INSTANCE's
+  extensions (`val p = Parser(); import p.*`) is not modeled.
+
+  A given's conditions may be written before an arrow (`given [A: Show] =>
+  Show[List[A]]:`, `given (c: Config) => Db = …`) or as a `using` clause, its
+  body after `:` or `with`, and a conditional given may be `= expr`. A context
+  bound may be several (`[A: {Show, Eq}]`, `[A: Show : Eq]`) and named (`Show
+  as s`).
+
   `given` as an implicit CLASS or with an `inline` body is not modeled.
 
 - **A repeated `@main` parameter, and two `@main` methods in one file.**

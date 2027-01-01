@@ -131,7 +131,9 @@ JIT of its own; it is a pure frontend over the shared engine. Highlights:
   or anonymous, `(using Sh[A])`, and visible inside the lambdas the body
   writes),
   `summon[T]` and Predef's `implicitly[T]` (an `Ordering[T]` with no given in
-  scope resolving to the standard library's), context bounds (`[A: Sh]`), `extension` methods and
+  scope resolving to the standard library's), context bounds (`[A: Sh]`, `[A:
+  {Sh, Eq as e}]`), conditional givens (`given [A: Sh] => Sh[List[A]]`, or with a
+  `using` clause), `extension` methods — members of a type class included — and
   `implicit class`es dispatched on the receiver's type — a generic receiver
   (`extension [A](a: A)`), a tuple or a collection receiver included — and implicit conversions applied where Scala applies
   them. A type-class instance is a singleton `object`, which already works as a

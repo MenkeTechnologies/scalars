@@ -119,6 +119,10 @@ struct Parser {
     implicits: Vec<(String, String)>,
     /// `extension` declarations — see [`Program::extensions`].
     extensions: Vec<(String, String, String)>,
+    /// See [`Program::member_extensions`].
+    member_extensions: Vec<MemberExtension>,
+    /// See [`Program::class_tparams`].
+    class_tparams: HashMap<String, Vec<String>>,
     /// See [`Program::implicit_classes`].
     implicit_classes: Vec<String>,
     /// See [`Program::cond_givens`].
@@ -194,6 +198,8 @@ impl Parser {
             wildcards: Vec::new(),
             implicits: Vec::new(),
             extensions: Vec::new(),
+            member_extensions: Vec::new(),
+            class_tparams: HashMap::new(),
             implicit_classes: Vec::new(),
             cond_givens: Vec::new(),
             ctor_implicits: HashMap::new(),
@@ -444,6 +450,22 @@ fn scan_empty_first_clause(toks: &[Token]) -> HashSet<String> {
         }
     }
     out
+}
+
+/// The signature of a conditional given — see [`Parser::conditional_given`].
+struct GivenSig {
+    name: Option<String>,
+    tparams: Vec<String>,
+    /// The instances it is built from, as `(name, type)`.
+    needs: Vec<(String, String)>,
+    ty: String,
+}
+
+/// An `extension` clause — see [`Parser::extension_group`].
+struct ExtensionGroup {
+    tparams: Vec<String>,
+    recv_ty: String,
+    methods: Vec<Func>,
 }
 
 /// What a class or trait body declares — see [`Parser::class_body`].
@@ -725,6 +747,8 @@ impl Parser {
             import_wildcards: std::mem::take(&mut self.wildcards),
             implicits: std::mem::take(&mut self.implicits),
             extensions: std::mem::take(&mut self.extensions),
+            member_extensions: std::mem::take(&mut self.member_extensions),
+            class_tparams: std::mem::take(&mut self.class_tparams),
             implicit_classes: std::mem::take(&mut self.implicit_classes),
             cond_givens: std::mem::take(&mut self.cond_givens),
             ctor_implicits: std::mem::take(&mut self.ctor_implicits),
@@ -1087,6 +1111,7 @@ impl Parser {
         self.advance(); // `class` / `trait`
         let name = self.ident()?;
         let (tparams, bounds) = self.type_param_clause()?;
+        self.class_tparams.insert(name.clone(), tparams.clone());
         // The primary constructor's own access modifier — `class W private
         // (n: Int)` — restricts who may call `new`, which only the reference's
         // type checker enforces; a program it accepts runs the same without it.
@@ -1104,7 +1129,7 @@ impl Parser {
             param_defaults,
             first_list,
             ..
-        } = self.ctor_params(&name, tparams, bounds)?;
+        } = self.ctor_params(&name, tparams.clone(), bounds)?;
         // `extends Parent[(args)] [with T]*`.
         let (parents, super_args) = self.parents_clause()?;
         self.skip_derives_clause();
@@ -1112,7 +1137,7 @@ impl Parser {
             body,
             methods,
             field_names,
-        } = self.class_body(&name, is_trait, &params)?;
+        } = self.class_body(&name, is_trait, &tparams, &params)?;
         Ok(ClassDecl {
             name,
             is_case,
@@ -1257,6 +1282,7 @@ impl Parser {
         &mut self,
         name: &str,
         is_trait: bool,
+        tparams: &[String],
         params: &[String],
     ) -> Result<ClassBody, String> {
         let depth = self.type_path.len();
@@ -1279,6 +1305,8 @@ impl Parser {
                     self.auxiliary_ctor(name, aux, &mut methods, line)?;
                 } else if self.is(&Tok::Def) {
                     methods.push(self.parse_def()?);
+                } else if self.at_extension() {
+                    methods.extend(self.member_extension(name, tparams)?);
                 } else if self.at_enum_start() {
                     self.enum_decl()?;
                 } else if self.at_nested_declaration() {
@@ -1406,7 +1434,7 @@ impl Parser {
         &mut self,
         class: &str,
         tparams: Vec<String>,
-        bounds: Vec<(String, String)>,
+        bounds: Vec<ContextBound>,
     ) -> Result<CtorParams, String> {
         let mut out = CtorParams::default();
         // Every parameter list joins the one field list; the length of the
@@ -1423,13 +1451,14 @@ impl Parser {
             lists += 1;
         }
         // A context bound is one more implicit parameter, after every other.
-        for (i, (tparam, bound)) in bounds.into_iter().enumerate() {
+        for (i, bound) in bounds.into_iter().enumerate() {
             if lists > 0 {
                 out.first_list.get_or_insert(out.params.len());
             }
             out.implicits.get_or_insert(out.params.len());
-            out.params.push(format!("evidence${}", i + 1));
-            out.param_tys.push(Some(format!("{bound}[{tparam}]")));
+            out.params
+                .push(bound.name.unwrap_or_else(|| format!("evidence${}", i + 1)));
+            out.param_tys.push(Some(bound.ty));
             out.param_by_name.push(false);
             out.param_defaults.push(None);
         }
@@ -1938,10 +1967,10 @@ impl Parser {
     /// is on `def`. Type parameters and parameter/return types are consumed but
     /// only parameter *names* are kept (the runtime is dynamically typed).
     /// The `[…]` clause of a `def`: its type-parameter names, and the context
-    /// bounds written on them as `(type param, bounding type)` pairs.
+    /// bounds written on them.
     ///
-    /// `[A]` answers `(["A"], [])`; `[A: Sh]` answers `(["A"], [("A", "Sh")])`,
-    /// which the caller turns into a `using` parameter of type `Sh[A]`.
+    /// `[A]` answers `(["A"], [])`; `[A: Sh]` answers `(["A"], [Sh[A]])`, which
+    /// the caller turns into a `using` parameter of that type.
     fn type_param_clause(&mut self) -> Result<TypeParams, String> {
         let mut names = Vec::new();
         let mut bounds = Vec::new();
@@ -1949,37 +1978,61 @@ impl Parser {
             return Ok((names, bounds));
         }
         self.advance();
-        let mut depth = 1u32;
-        while depth > 0 && !self.is(&Tok::Eof) {
-            match self.peek().clone() {
-                Tok::LBracket => {
-                    depth += 1;
-                    self.advance();
-                }
-                Tok::RBracket => {
-                    depth -= 1;
-                    self.advance();
-                }
-                // A name at the TOP level of the clause is a type parameter;
-                // one nested inside a bound's own arguments is not.
-                Tok::Ident(w) if depth == 1 => {
-                    self.advance();
-                    if self.is(&Tok::Colon) {
+        while !self.is(&Tok::RBracket) && !self.is(&Tok::Eof) {
+            self.skip_annotations();
+            // A variance mark or a comma between parameters.
+            let Tok::Ident(name) = self.advance() else {
+                continue;
+            };
+            // `F[_]` — the parameter's own parameters.
+            if self.is(&Tok::LBracket) {
+                self.skip_bracket_group();
+            }
+            while matches!(self.peek(), Tok::Lt | Tok::Gt) {
+                self.advance();
+                self.eat(&Tok::Colon)?;
+                self.type_ref()?;
+            }
+            // `A: Show`, `A: Show : Eq`, `A: {Show, Eq as e}`.
+            while self.is(&Tok::Colon) {
+                self.advance();
+                let braced = self.is(&Tok::LBrace);
+                loop {
+                    if braced {
                         self.advance();
-                        let b = self.type_ref()?;
-                        bounds.push((w.clone(), b));
+                        self.skip_seps();
                     }
-                    names.push(w);
+                    bounds.push(self.context_bound(&name)?);
+                    self.skip_seps();
+                    if !braced || !self.is(&Tok::Comma) {
+                        break;
+                    }
                 }
-                _ => {
-                    self.advance();
+                if braced {
+                    self.eat(&Tok::RBrace)?;
                 }
             }
+            names.push(name);
         }
+        self.eat(&Tok::RBracket)?;
         for n in &names {
             self.type_aliases.remove(n);
         }
         Ok((names, bounds))
+    }
+
+    /// One context bound of the type parameter `tparam`: `Show`, or the named
+    /// `Show as s`.
+    fn context_bound(&mut self, tparam: &str) -> Result<ContextBound, String> {
+        let bound = self.type_ref_stop_with()?;
+        let named = matches!(self.peek(), Tok::Ident(w) if w == "as");
+        if named {
+            self.advance();
+        }
+        Ok(ContextBound {
+            name: named.then(|| self.ident()).transpose()?,
+            ty: format!("{bound}[{tparam}]"),
+        })
     }
 
     fn parse_def(&mut self) -> Result<Func, String> {
@@ -2015,12 +2068,24 @@ impl Parser {
         let (type_params, bounds) = self.type_param_clause()?;
         // Parameter list. Scala allows a parameterless `def name = …`, so the
         // `(` is optional.
-        let (params, sig) = self.param_list()?;
+        let (mut params, mut sig) = self.param_list()?;
         // Optional `: ReturnType`.
         let mut ret_ty = None;
         if self.is(&Tok::Colon) {
             self.advance();
             ret_ty = Some(self.type_ref()?);
+        }
+        // A context bound is a `using` parameter with no name of its own, so
+        // one is synthesized. It goes LAST, after every written clause, which
+        // is where Scala puts it.
+        for (i, bound) in bounds.into_iter().enumerate() {
+            params.push(bound.name.unwrap_or_else(|| format!("evidence${}", i + 1)));
+            sig.push(ParamSig {
+                ty: Some(bound.ty),
+                implicit_clause: true,
+                clause_start: i == 0,
+                ..ParamSig::default()
+            });
         }
         // No `= body` — an abstract declaration (`def area: Double` in a trait).
         if !self.is(&Tok::Assign) {
@@ -2033,20 +2098,6 @@ impl Parser {
                 captured: 0,
                 body: Vec::new(),
                 is_abstract: true,
-            });
-        }
-        // A context bound is a `using` parameter with no name of its own, so
-        // one is synthesized. It goes LAST, after every written clause, which
-        // is where Scala puts it.
-        let mut params = params;
-        let mut sig = sig;
-        for (i, (tp, bound)) in bounds.iter().enumerate() {
-            params.push(format!("evidence${}", i + 1));
-            sig.push(ParamSig {
-                ty: Some(format!("{bound}[{tp}]")),
-                implicit_clause: true,
-                clause_start: i == 0,
-                ..ParamSig::default()
             });
         }
         self.eat(&Tok::Assign)?;
@@ -2927,9 +2978,8 @@ impl Parser {
         };
         let ty = self.type_ref_stop_with()?;
         // `with { … }` — a type-class instance, whose body is an object's.
-        if matches!(self.peek(), Tok::Ident(w) if w == "with") {
-            self.advance();
-            let (body, methods) = self.given_body()?;
+        if self.at_given_body() {
+            let (body, methods) = self.given_body(&name, &[])?;
             self.declared.push(name.clone());
             self.objects.push(ObjectDecl {
                 name: name.clone(),
@@ -3053,7 +3103,126 @@ impl Parser {
         tys
     }
 
-    /// The `{ … }` body of a `given … with`, read as an object's members.
+    /// The signature of a given written with a `using` clause (cursor just past
+    /// `given`): `given show[A](using s: Show[A]): Show[List[A]]`. `None`
+    /// (cursor unmoved) for an ordinary given.
+    fn using_given(&mut self) -> Result<Option<GivenSig>, String> {
+        let start = self.pos;
+        let named = matches!(self.peek(), Tok::Ident(_))
+            && matches!(self.peek_at(1), Tok::LBracket | Tok::LParen);
+        if !named && !self.is(&Tok::LBracket) {
+            return Ok(None);
+        }
+        let name = named.then(|| self.ident()).transpose()?;
+        let (tparams, bounds) = self.type_param_clause()?;
+        let mut needs = self.using_clauses("given$arg")?;
+        for bound in bounds {
+            let name = bound.name;
+            needs.push((
+                name.unwrap_or_else(|| format!("given$arg{}", needs.len())),
+                bound.ty,
+            ));
+        }
+        if !self.is(&Tok::Colon) {
+            self.pos = start;
+            return Ok(None);
+        }
+        self.advance();
+        Ok(Some(GivenSig {
+            name,
+            tparams,
+            needs,
+            ty: self.type_ref_stop_with()?,
+        }))
+    }
+
+    /// The signature of a given written with its conditions before an arrow
+    /// (cursor just past `given`): `given [A: Show] => Show[List[A]]`, `given
+    /// ord: [A] => (o: Ord[A]) => Ord[List[A]]`, `given (c: Config) => Db`.
+    /// `None` (cursor unmoved) when it has no conditions.
+    fn arrow_given(&mut self) -> Result<Option<GivenSig>, String> {
+        let start = self.pos;
+        let named = matches!(self.peek(), Tok::Ident(_)) && matches!(self.peek_at(1), Tok::Colon);
+        let name = named.then(|| self.ident()).transpose()?;
+        if named {
+            self.advance();
+        }
+        let (mut tparams, mut bounds) = (Vec::new(), Vec::new());
+        if self.is(&Tok::LBracket) {
+            (tparams, bounds) = self.type_param_clause()?;
+            if !self.is(&Tok::FatArrow) {
+                self.pos = start;
+                return Ok(None);
+            }
+            self.advance();
+        }
+        let mut needs = Vec::new();
+        for b in bounds {
+            let n = b
+                .name
+                .unwrap_or_else(|| format!("given$arg{}", needs.len()));
+            needs.push((n, b.ty));
+        }
+        let mut conditions = 0;
+        while let Some(after) = self.given_condition_end() {
+            self.given_condition(&mut needs)?;
+            self.pos = after;
+            conditions += 1;
+        }
+        if tparams.is_empty() && conditions == 0 {
+            self.pos = start;
+            return Ok(None);
+        }
+        let ty = self.type_ref_stop_with()?;
+        Ok(Some(GivenSig {
+            name,
+            tparams,
+            needs,
+            ty,
+        }))
+    }
+
+    /// The position just past the `=>` that ends the given condition at the
+    /// cursor: a parenthesized clause or a single type.
+    fn given_condition_end(&mut self) -> Option<usize> {
+        let start = self.pos;
+        if self.is(&Tok::LParen) {
+            self.skip_paren_group();
+        } else if self.type_ref_inner(false, true, false).is_err() {
+            self.pos = start;
+            return None;
+        }
+        let end = self.is(&Tok::FatArrow).then_some(self.pos + 1);
+        self.pos = start;
+        end
+    }
+
+    /// One condition of a given, added to `needs`: `Show[A]`, `(Show[A],
+    /// Show[B])` or `(ord: Ord[A])`.
+    fn given_condition(&mut self, needs: &mut Vec<(String, String)>) -> Result<(), String> {
+        let clause = self.is(&Tok::LParen);
+        if clause {
+            self.advance();
+        }
+        while !self.is(&Tok::RParen) {
+            let named =
+                matches!(self.peek(), Tok::Ident(_)) && matches!(self.peek_at(1), Tok::Colon);
+            let name = if named {
+                let n = self.ident()?;
+                self.advance();
+                n
+            } else {
+                format!("given$arg{}", needs.len())
+            };
+            needs.push((name, self.type_ref_inner(clause, false, false)?));
+            if !self.is(&Tok::Comma) {
+                break;
+            }
+            self.advance();
+        }
+        Ok(())
+    }
+
     /// `given name[A](using s: Show[A]): Show[List[A]] with { … }` — a
     /// CONDITIONAL given (cursor just past `given`): an instance that exists for
     /// every `A` with a `Show[A]` in scope. Declared as a class whose
@@ -3061,94 +3230,117 @@ impl Parser {
     /// resolution can build `new name(…)` for a concrete type. `None` (cursor
     /// unmoved) for an ordinary given.
     fn conditional_given(&mut self) -> Result<Option<StmtKind>, String> {
-        let start = self.pos;
-        let named = matches!(self.peek(), Tok::Ident(_))
-            && matches!(self.peek_at(1), Tok::LBracket | Tok::LParen);
-        if !named && !self.is(&Tok::LBracket) {
+        let Some(GivenSig {
+            name,
+            tparams,
+            needs,
+            ty,
+        }) = (match self.arrow_given()? {
+            Some(sig) => Some(sig),
+            None => self.using_given()?,
+        })
+        else {
             return Ok(None);
-        }
-        let name = if named {
-            self.ident()?
-        } else {
+        };
+        let name = name.unwrap_or_else(|| {
             self.givens += 1;
             format!("given${}", self.givens)
-        };
-        let (tparams, _) = self.type_param_clause()?;
-        let mut params = Vec::new();
-        let mut param_tys = Vec::new();
-        while self.is(&Tok::LParen) {
-            self.advance();
-            if !matches!(self.peek(), Tok::Ident(w) if w == "using") {
-                self.pos = start;
-                return Ok(None);
-            }
-            self.advance();
-            loop {
-                // `s: Show[A]`, or an anonymous `Show[A]`.
-                let pname = if matches!(self.peek(), Tok::Ident(_))
-                    && matches!(self.peek_at(1), Tok::Colon)
-                {
-                    let p = self.ident()?;
-                    self.advance();
-                    p
-                } else {
-                    format!("given$arg{}", params.len())
-                };
-                params.push(pname);
-                param_tys.push(Some(self.type_ref()?));
-                if !self.is(&Tok::Comma) {
-                    break;
-                }
-                self.advance();
-            }
-            self.eat(&Tok::RParen)?;
-        }
-        if !self.is(&Tok::Colon) {
-            self.pos = start;
-            return Ok(None);
-        }
-        self.advance();
-        let ty = self.type_ref_stop_with()?;
-        if !matches!(self.peek(), Tok::Ident(w) if w == "with") {
-            return Err(format!(
-                "scalars: a conditional given needs a `with {{ … }}` body (line {})",
-                self.line()
-            ));
-        }
-        self.advance();
+        });
+        let (params, param_tys): (Vec<String>, Vec<String>) = needs.into_iter().unzip();
         let line = self.line();
-        let (body, methods) = self.given_body()?;
-        let n = params.len();
-        self.declare_class(
-            ClassDecl {
+        // `given [A](using Show[A]): Show[Option[A]] = expr` — an instance per
+        // resolution, so a function of the `using` instances.
+        let is_def = self.is(&Tok::Assign);
+        if is_def {
+            self.advance();
+            self.skip_seps();
+            let body = self.expression()?;
+            self.func_owners
+                .insert(name.clone(), self.type_path.clone());
+            self.funcs.push(Func {
                 name: name.clone(),
-                is_case: false,
-                is_trait: false,
-                parents: vec![base_type_name(&ty)],
-                super_args: Vec::new(),
-                field_names: params.clone(),
+                sig: param_tys
+                    .iter()
+                    .map(|t| ParamSig {
+                        ty: Some(t.clone()),
+                        implicit_clause: true,
+                        ..ParamSig::default()
+                    })
+                    .collect(),
                 params,
-                param_by_name: vec![false; n],
-                param_tys: param_tys.clone(),
-                param_defaults: vec![None; n],
-                first_list: None,
-                body,
-                methods,
-                captures: Vec::new(),
-            },
-            line,
-        )?;
+                type_params: tparams.clone(),
+                ret_ty: Some(ty.clone()),
+                captured: 0,
+                body: vec![Stmt {
+                    line,
+                    kind: StmtKind::Expr(body),
+                }],
+                is_abstract: false,
+            });
+        } else {
+            if !self.at_given_body() {
+                return Err(format!(
+                    "scalars: a conditional given needs a `with {{ … }}` body or `= …` (line {line})"
+                ));
+            }
+            let (body, methods) = self.given_body(&name, &tparams)?;
+            let n = params.len();
+            if n > 0 {
+                self.ctor_implicits.insert(
+                    name.clone(),
+                    CtorImplicits {
+                        first: 0,
+                        tparams: tparams.clone(),
+                        param_tys: param_tys.iter().cloned().map(Some).collect(),
+                    },
+                );
+            }
+            self.declare_class(
+                ClassDecl {
+                    name: name.clone(),
+                    is_case: false,
+                    is_trait: false,
+                    parents: vec![base_type_name(&ty)],
+                    super_args: Vec::new(),
+                    field_names: params.clone(),
+                    params,
+                    param_by_name: vec![false; n],
+                    param_tys: param_tys.iter().cloned().map(Some).collect(),
+                    param_defaults: vec![None; n],
+                    first_list: None,
+                    body,
+                    methods,
+                    captures: Vec::new(),
+                },
+                line,
+            )?;
+        }
         self.cond_givens.push(CondGiven {
             name,
-            is_def: false,
+            is_def,
             tparams,
             result: ty,
-            needs: param_tys.into_iter().flatten().collect(),
+            needs: param_tys,
         });
         Ok(Some(StmtKind::Expr(Expr::Tuple(Vec::new()))))
     }
 
-    fn given_body(&mut self) -> Result<(Vec<Stmt>, Vec<Func>), String> {
+    /// Whether a given's body follows, stepping over the `with` that may
+    /// introduce it (`given Show[Int] with { … }`, or `given Show[Int]:` and its
+    /// members on the deeper lines).
+    fn at_given_body(&mut self) -> bool {
+        if matches!(self.peek(), Tok::Ident(w) if w == "with") {
+            self.advance();
+        }
+        self.is(&Tok::LBrace)
+    }
+
+    /// The `{ … }` body of the given `name`, read as an object's members.
+    fn given_body(
+        &mut self,
+        name: &str,
+        tparams: &[String],
+    ) -> Result<(Vec<Stmt>, Vec<Func>), String> {
         let mut body = Vec::new();
         let mut methods = Vec::new();
         self.eat(&Tok::LBrace)?;
@@ -3157,6 +3349,8 @@ impl Parser {
             self.skip_member_modifiers();
             if self.is(&Tok::Def) {
                 methods.push(self.parse_def()?);
+            } else if self.at_extension() {
+                methods.extend(self.member_extension(name, tparams)?);
             } else {
                 body.push(self.statement()?);
             }
@@ -3175,55 +3369,80 @@ impl Parser {
     /// of it — so an extension costs nothing a normal call does not, and needs
     /// no dispatch at run time.
     fn extension_decl(&mut self) -> Result<StmtKind, String> {
+        let group = self.extension_group()?;
+        for mut f in group.methods {
+            let hoisted = format!("extension${}${}", base_type_name(&group.recv_ty), f.name);
+            self.extensions.push((
+                extension_receiver_key(&group.recv_ty, &group.tparams),
+                f.name.clone(),
+                hoisted.clone(),
+            ));
+            self.func_owners
+                .insert(hoisted.clone(), self.type_path.clone());
+            f.name = hoisted;
+            self.funcs.push(f);
+        }
+        // A declaration, not a statement.
+        Ok(StmtKind::Expr(Expr::Tuple(Vec::new())))
+    }
+
+    /// An `extension` clause that is a MEMBER of the type `owner` (`trait
+    /// Show[A] { extension (a: A) def shown: String }`, or the body of a `given
+    /// … with`): methods of the type whose first parameter is the receiver, as
+    /// scalac compiles them. `x.shown` reaches one through an instance of
+    /// `owner` in the implicit scope.
+    fn member_extension(
+        &mut self,
+        owner: &str,
+        owner_tparams: &[String],
+    ) -> Result<Vec<Func>, String> {
+        let group = self.extension_group()?;
+        for f in &group.methods {
+            self.member_extensions.push(MemberExtension {
+                owner: owner.to_string(),
+                owner_tparams: owner_tparams.to_vec(),
+                name: f.name.clone(),
+                recv_ty: group.recv_ty.clone(),
+                tparams: group.tparams.clone(),
+            });
+        }
+        Ok(group.methods)
+    }
+
+    /// Parse an `extension` clause (cursor on `extension`): each method with
+    /// the receiver prepended to its parameters, still under its own name.
+    fn extension_group(&mut self) -> Result<ExtensionGroup, String> {
         self.advance(); // `extension`
                         // An extension may itself be generic (`extension [A](xs: List[A])`).
-        let (tparams, _) = self.type_param_clause()?;
+        let (tparams, bounds) = self.type_param_clause()?;
         self.eat(&Tok::LParen)?;
         let recv_name = self.ident()?;
         self.eat(&Tok::Colon)?;
         let recv_ty = self.type_ref()?;
         self.eat(&Tok::RParen)?;
         // `extension [A](xs: List[A])(using s: Show[A])` — the extension's own
-        // `using` clause, which every method it declares takes as well.
-        let mut using: Vec<(String, String)> = Vec::new();
-        while self.is(&Tok::LParen) && matches!(self.peek_at(1), Tok::Ident(w) if w == "using") {
-            self.advance();
-            self.advance();
-            loop {
-                let pname = if matches!(self.peek(), Tok::Ident(_))
-                    && matches!(self.peek_at(1), Tok::Colon)
-                {
-                    let p = self.ident()?;
-                    self.advance();
-                    p
-                } else {
-                    format!("ext$using{}", using.len())
-                };
-                using.push((pname, self.type_ref()?));
-                if !self.is(&Tok::Comma) {
-                    break;
-                }
-                self.advance();
-            }
-            self.eat(&Tok::RParen)?;
+        // `using` clause, which every method it declares takes as well, and so
+        // do its context bounds.
+        let mut using = self.using_clauses("ext$using")?;
+        for bound in bounds {
+            let name = bound.name;
+            using.push((
+                name.unwrap_or_else(|| format!("ext$using{}", using.len())),
+                bound.ty,
+            ));
         }
         let braced = self.is(&Tok::LBrace);
         if braced {
             self.advance();
             self.skip_seps();
         }
+        let mut methods = Vec::new();
         loop {
             self.skip_member_modifiers();
             if !self.is(&Tok::Def) {
                 break;
             }
             let mut f = self.parse_def()?;
-            let hoisted = format!("extension${}${}", base_type_name(&recv_ty), f.name);
-            self.extensions.push((
-                extension_receiver_key(&recv_ty, &tparams),
-                f.name.clone(),
-                hoisted.clone(),
-            ));
             // The receiver is prepended as the first parameter, so the body's
             // reference to it resolves like any other.
             f.params.insert(0, recv_name.clone());
@@ -3258,10 +3477,7 @@ impl Parser {
                     f.type_params.push(tp.clone());
                 }
             }
-            self.func_owners
-                .insert(hoisted.clone(), self.type_path.clone());
-            f.name = hoisted;
-            self.funcs.push(f);
+            methods.push(f);
             if !braced {
                 break;
             }
@@ -3270,8 +3486,39 @@ impl Parser {
         if braced {
             self.eat(&Tok::RBrace)?;
         }
-        // A declaration, not a statement.
-        Ok(StmtKind::Expr(Expr::Tuple(Vec::new())))
+        Ok(ExtensionGroup {
+            tparams,
+            recv_ty,
+            methods,
+        })
+    }
+
+    /// The `(using s: Show[A], Ord[A])` clauses at the cursor, as `(name, type)`
+    /// pairs. An anonymous parameter is named `anon` and its position.
+    fn using_clauses(&mut self, anon: &str) -> Result<Vec<(String, String)>, String> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        while self.is(&Tok::LParen) && matches!(self.peek_at(1), Tok::Ident(w) if w == "using") {
+            self.advance();
+            self.advance();
+            loop {
+                let named =
+                    matches!(self.peek(), Tok::Ident(_)) && matches!(self.peek_at(1), Tok::Colon);
+                let name = if named {
+                    let n = self.ident()?;
+                    self.advance();
+                    n
+                } else {
+                    format!("{anon}{}", out.len())
+                };
+                out.push((name, self.type_ref()?));
+                if !self.is(&Tok::Comma) {
+                    break;
+                }
+                self.advance();
+            }
+            self.eat(&Tok::RParen)?;
+        }
+        Ok(out)
     }
 
     fn local_decl(&mut self) -> Result<StmtKind, String> {
@@ -3422,7 +3669,7 @@ impl Parser {
         let mut s = String::new();
         loop {
             match self.peek().clone() {
-                Tok::Ident(w) if stop_with && !s.is_empty() && w == "with" => break,
+                Tok::Ident(w) if stop_with && !s.is_empty() && (w == "with" || w == "as") => break,
                 // A UNION or INTERSECTION type — `Int | String`, `A & B`. Both
                 // are kept verbatim: the runtime is dynamically typed, so what
                 // they constrain is checked by the `match` a program writes
@@ -4985,6 +5232,11 @@ impl Parser {
         self.call(name, line)
     }
 
+    fn at_extension(&self) -> bool {
+        matches!(self.peek(), Tok::Ident(w) if w == "extension")
+            && matches!(self.peek_at(1), Tok::LParen | Tok::LBracket)
+    }
+
     /// Whether the cursor is on a token that can only begin a top-level
     /// declaration: `case` (of `case class`/`case object`), `object`, the
     /// `class`/`trait` soft keywords, or the `def`/`val`/`var` of a Scala 3
@@ -4996,9 +5248,7 @@ impl Parser {
     fn at_soft_declaration_start(&self) -> bool {
         match self.peek() {
             Tok::Ident(w) if w == "given" => self.starts_given(),
-            Tok::Ident(w) if w == "extension" => {
-                matches!(self.peek_at(1), Tok::LParen | Tok::LBracket)
-            }
+            Tok::Ident(_) if self.at_extension() => true,
             Tok::Ident(w) if w == "implicit" => {
                 matches!(self.peek_at(1), Tok::Def | Tok::Val | Tok::Var)
             }
@@ -5613,6 +5863,13 @@ impl Parser {
                 args: vec![e],
                 line,
             },
+            // An empty or one-sided value says nothing of its type arguments, so
+            // the ascription is what an implicit is resolved against.
+            _ if ty.contains('[') && undertyped(&e) => Expr::Call {
+                name: TYPED.to_string(),
+                args: vec![e, Expr::Str(ty)],
+                line,
+            },
             _ => e,
         })
     }
@@ -5790,7 +6047,7 @@ impl Parser {
             body,
             methods,
             field_names,
-        } = self.class_body(&name, false, &params)?;
+        } = self.class_body(&name, false, &[], &params)?;
         let decl = ClassDecl {
             name: name.clone(),
             is_case: false,
@@ -7038,10 +7295,17 @@ const MUTABLE_PREFIXES: &[&str] = &["scala", "collection", "mutable"];
 /// answers `Sh`. A `given … with` mixes in the base type, since that is the
 /// trait whose members it implements; the arguments are a typing concern this
 /// frontend does not model.
-/// A `def`'s type-parameter names, and the context bounds written on them as
-/// `(type param, bounding type)` pairs — what [`Parser::type_param_clause`]
-/// reads out of a `[…]` clause.
-type TypeParams = (Vec<String>, Vec<(String, String)>);
+/// A `def`'s type-parameter names, and the context bounds written on them — what
+/// [`Parser::type_param_clause`] reads out of a `[…]` clause.
+type TypeParams = (Vec<String>, Vec<ContextBound>);
+
+/// The `using` parameter a context bound stands for.
+struct ContextBound {
+    /// The name `Show as s` gives it.
+    name: Option<String>,
+    /// `Show[A]`, for the bound `A: Show`.
+    ty: String,
+}
 
 /// The two type arguments of a `Conversion[A, B]`, or `None` for any other
 /// type. Split at the TOP-level comma, so `Conversion[List[A], B]` reads
@@ -7095,6 +7359,16 @@ fn default_value(ty: &str) -> Expr {
 /// is wrapped in where nothing else could name it (`List.empty[Int]`). It
 /// evaluates to `e`; only the compiler's type naming reads `T`.
 pub const TYPED: &str = "typed$";
+/// Whether `e` leaves a type argument of its own type open: `None`, `Nil`,
+/// `Left(x)`, `Right(x)`.
+fn undertyped(e: &Expr) -> bool {
+    match e {
+        Expr::Var(n) => matches!(n.as_str(), "None" | "Nil"),
+        Expr::Call { name, .. } => matches!(name.as_str(), "Left" | "Right"),
+        _ => false,
+    }
+}
+
 /// The companions whose `empty[T]` a [`TYPED`] wrapper records.
 const TYPED_EMPTY_OWNERS: &[&str] = &[
     "List",
