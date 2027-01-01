@@ -21,8 +21,9 @@ pub struct Capture {
     pub ty: Option<String>,
     /// The field holds the binding's heap CELL: a `var` both sides write.
     pub by_ref: bool,
-    /// A `using` parameter of the `def` around the class: a given in its body.
-    pub given: bool,
+    /// For a given of the block around the class, how its body reads it: the
+    /// field, or `field.apply` for one initialized at its first use.
+    pub given: Option<String>,
 }
 
 /// One implicit conversion: the type it converts FROM, the type it converts TO,
@@ -129,6 +130,9 @@ pub struct Program {
     /// whose type matches. An annotation is required, because the type is the
     /// only thing that selects one.
     pub implicits: Vec<(String, String)>,
+    /// The names among [`Self::implicits`] declared in a block, whose scope the
+    /// statement [`crate::parser::GIVEN_MARK`] after the declaration opens.
+    pub block_givens: HashSet<String>,
     /// The types declared as members of a class or object, by its name. This
     /// and the three tables below are what [`crate::scoping`] reads of where
     /// the parser found each declaration.

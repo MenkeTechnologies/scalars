@@ -141,11 +141,9 @@ struct Compiler {
     lazies: HashSet<String>,
     /// The implicit scope: `(name, declared type)` for every `implicit val` —
     /// see [`Compiler::implicit_args`].
-    implicits: Vec<(String, String)>,
-    /// Where the CURRENT body's own implicit parameters begin in
-    /// [`Self::implicits`]. Scala prefers the innermost binding, so a `using`
-    /// parameter wins over a same-typed given declared outside the `def`.
-    implicit_floor: usize,
+    implicits: ImplicitScope,
+    /// See [`Program::block_givens`].
+    block_givens: HashSet<String>,
     /// Each user `def`'s type-parameter names, for the substitution
     /// [`Compiler::infer_type_args`] makes.
     func_type_params: HashMap<String, Vec<String>>,
@@ -360,9 +358,7 @@ struct PendingClosure {
     /// summon[Ord[A]]…)`), and the body is emitted long after that `def`'s scope
     /// was restored, so the scope travels with it — and each local given is
     /// captured, so the name it resolves to is bound in the closure frame.
-    implicits: Vec<(String, String)>,
-    /// [`Compiler::implicit_floor`] at the lambda site.
-    implicit_floor: usize,
+    implicits: ImplicitScope,
 }
 
 /// Compile-time class shape.
@@ -496,8 +492,69 @@ struct Scope {
 /// The scope a member `def`'s clauses replace while its body is compiled.
 struct MemberClauses {
     by_name: HashSet<String>,
-    implicits: Vec<(String, String)>,
-    floor: usize,
+    implicits: ImplicitScope,
+}
+
+/// The givens visible where code is being compiled, as `(name, type)`, outermost
+/// scope first: the program's own, then one scope per enclosing parameter clause
+/// or block that declares some.
+#[derive(Clone, Default)]
+struct ImplicitScope {
+    entries: Vec<(String, String)>,
+    /// Where each nested scope begins in `entries`.
+    starts: Vec<usize>,
+}
+
+impl std::ops::Deref for ImplicitScope {
+    type Target = [(String, String)];
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl ImplicitScope {
+    /// Open a scope holding `givens`.
+    fn nest(&mut self, givens: impl IntoIterator<Item = (String, String)>) {
+        self.starts.push(self.entries.len());
+        self.entries.extend(givens);
+    }
+
+    /// Put `given` in a scope of its own just outside the innermost one.
+    fn nest_outside(&mut self, given: (String, String)) {
+        let at = self.starts.pop().unwrap_or(self.entries.len());
+        self.entries.insert(at, given);
+        self.starts.extend([at, at + 1]);
+    }
+
+    /// Close the scopes opened since there were `depth`.
+    fn unnest(&mut self, depth: usize) {
+        if let Some(&start) = self.starts.get(depth) {
+            self.entries.truncate(start);
+            self.starts.truncate(depth);
+        }
+    }
+
+    /// The program's own givens, outside every nested scope.
+    fn outermost(&self) -> &[(String, String)] {
+        &self.entries[..self.starts.first().copied().unwrap_or(self.entries.len())]
+    }
+
+    /// The givens of the nested scopes.
+    fn nested(&self) -> &[(String, String)] {
+        &self.entries[self.outermost().len()..]
+    }
+
+    /// The nested scopes, innermost first.
+    fn scopes(&self) -> impl Iterator<Item = &[(String, String)]> {
+        (0..self.starts.len()).rev().map(|i| {
+            let end = self
+                .starts
+                .get(i + 1)
+                .copied()
+                .unwrap_or(self.entries.len());
+            &self.entries[self.starts[i]..end]
+        })
+    }
 }
 
 /// Where a name lives: a frame slot (function-local) or a global.
@@ -1031,8 +1088,11 @@ fn compile_inner(prog: &Program, debug: bool) -> Result<Chunk, String> {
         imports: prog.imports.clone(),
         wildcards: prog.import_wildcards.clone(),
         lazies: HashSet::new(),
-        implicits: prog.implicits.clone(),
-        implicit_floor: 0,
+        implicits: ImplicitScope {
+            entries: prog.implicits.clone(),
+            starts: Vec::new(),
+        },
+        block_givens: prog.block_givens.clone(),
         extensions: prog.extensions.clone(),
         member_extensions: prog.member_extensions.clone(),
         class_tparams: prog.class_tparams.clone(),
@@ -2279,9 +2339,11 @@ impl Compiler {
                 fields.contains(n)
                     || self.class_defines_method(&cname, n)
                     || matches!(n.as_str(), "getClass" | "toString" | "hashCode")
-            }) || self.implicits[self.implicit_floor..]
+            }) || self
+                .implicits
+                .nested()
                 .iter()
-                .any(|(n, _)| fields.contains(n));
+                .any(|(n, _)| fields.contains(n.trim_end_matches(".apply")));
             if uses_this
                 && self
                     .scope
@@ -2297,8 +2359,8 @@ impl Compiler {
         // given the body resolves (a `summon`, or an implicit argument the body
         // supplies to a call) is a read of one — captured like any free name.
         if let Some(scope) = self.scope.as_ref() {
-            for (n, _) in &self.implicits {
-                if scope.slots.contains_key(n) && !captures.contains(n) {
+            for (n, _) in self.implicits.iter() {
+                if scope.slots.contains_key(n) && !captures.contains(n) && !params.contains(n) {
                     captures.push(n.clone());
                 }
             }
@@ -2338,7 +2400,6 @@ impl Compiler {
                     widths: self.widths.clone(),
                     param_widths: self.lambda_param_widths.clone(),
                     implicits: self.implicits.clone(),
-                    implicit_floor: self.implicit_floor,
                 });
                 Some(idx)
             }
@@ -2379,7 +2440,6 @@ impl Compiler {
             widths: self.widths.clone(),
             param_widths: self.lambda_param_widths.clone(),
             implicits: self.implicits.clone(),
-            implicit_floor: self.implicit_floor,
         });
         Ok(())
     }
@@ -2431,7 +2491,17 @@ impl Compiler {
         // `var n = 0` is still known to be an `Int` here.
         let saved_widths = std::mem::replace(&mut self.widths, pc.widths);
         let saved_implicits = std::mem::replace(&mut self.implicits, pc.implicits);
-        let saved_floor = std::mem::replace(&mut self.implicit_floor, pc.implicit_floor);
+        // A context function's parameters are givens, nested inside the scope
+        // the function was written in.
+        let context: Vec<(String, String)> = pc
+            .params
+            .iter()
+            .filter(|p| p.starts_with(crate::parser::CONTEXT_PARAM))
+            .filter_map(|p| Some((p.clone(), p.split_once(':')?.1.to_string())))
+            .collect();
+        if !context.is_empty() {
+            self.implicits.nest(context);
+        }
         for (i, p) in pc.params.iter().enumerate() {
             self.vals.insert(p.clone(), true);
             // A parameter SHADOWS any enclosing binding of the same name. Its own
@@ -2483,7 +2553,6 @@ impl Compiler {
         self.entry_this = saved_entry;
         self.by_name = saved_by_name;
         self.implicits = saved_implicits;
-        self.implicit_floor = saved_floor;
         Ok(())
     }
 
@@ -2511,6 +2580,14 @@ impl Compiler {
     /// effect, and leave the last statement's value on the stack (its expression
     /// value, or `Unit` for a non-expression last statement or an empty block).
     fn block_expr(&mut self, stmts: &[Stmt]) -> Result<(), String> {
+        let depth = self.implicits.starts.len();
+        let r = self.block_value(stmts);
+        self.implicits.unnest(depth);
+        r
+    }
+
+    /// [`Self::block_expr`], the givens the block declares left in scope.
+    fn block_value(&mut self, stmts: &[Stmt]) -> Result<(), String> {
         let Some((last, init)) = stmts.split_last() else {
             self.emit_unit(0);
             return Ok(());
@@ -3556,6 +3633,14 @@ impl Compiler {
             // Forcing it HERE — at the use, not at the call — is the whole point:
             // the argument runs once per read and not at all if never read.
             if self.by_name.contains(name) {
+                if let Some(givens) = self.context_givens(name)? {
+                    for g in &givens {
+                        self.expr(g)?;
+                    }
+                    self.b
+                        .emit(Op::CallBuiltin(crate::host::APPLY, givens.len() as u8), 0);
+                    return Ok(());
+                }
                 // `APPLY`'s operand count excludes the callee itself, so a
                 // zero-argument force is `APPLY, 0`.
                 self.b.emit(Op::CallBuiltin(crate::host::APPLY, 0), 0);
@@ -4063,11 +4148,12 @@ impl Compiler {
                 let subst: Vec<(String, String)> =
                     ext.owner_tparams.iter().cloned().zip(args).collect();
                 let recv = base_type(&substitute_type(&ext.recv_ty, &subst));
-                let any = i >= self.implicit_floor || ext.tparams.contains(&recv);
+                let local = i >= self.implicits.outermost().len();
+                let any = local || ext.tparams.contains(&recv);
                 let test = if any { "Any".to_string() } else { recv };
                 let target = ExtensionTarget::Instance(implicit_ref(given, 0));
                 out.push((test, target));
-                if i >= self.implicit_floor {
+                if local {
                     return out;
                 }
             }
@@ -4241,7 +4327,9 @@ impl Compiler {
                 let recv = normalize_type(&own.recv_ty);
                 unify_type(&recv, t, &own.tparams, &mut Vec::new())
             }
-            None => !self.implicits[self.implicit_floor..]
+            None => !self
+                .implicits
+                .nested()
                 .iter()
                 .any(|(_, t)| self.declares_extension(t, &ext.name)),
         };
@@ -6010,6 +6098,7 @@ impl Compiler {
     fn eta_partial(&self, name: &str, args: &[Expr], line: u32) -> Option<Expr> {
         let (params, sig, captured) = self.func_sig.get(name)?;
         let visible = params.len().checked_sub(*captured)?;
+        let (args, captures) = args.split_at(args.len().saturating_sub(*captured));
         if args.len() >= visible || args.iter().any(|a| matches!(a, Expr::NamedArg { .. })) {
             return None;
         }
@@ -6047,6 +6136,7 @@ impl Compiler {
         let missing: Vec<String> = (args.len()..next).map(|i| format!("$eta{i}")).collect();
         let mut full = args.to_vec();
         full.extend(missing.iter().map(|p| Expr::Var(p.clone())));
+        full.extend_from_slice(captures);
         Some(Expr::Lambda {
             params: missing,
             body: Box::new(Expr::Call {
@@ -6076,30 +6166,23 @@ impl Compiler {
     /// alternative is a program whose behaviour depends on declaration order.
     fn resolve_implicit(&self, ty: &str, line: u32) -> Result<Expr, String> {
         let ty = normalize_type(ty);
-        let all: Vec<(usize, &(String, String))> = self
+        if let Some(label) = self.boundary_label(&ty) {
+            return Ok(label);
+        }
+        // The innermost scope's candidates shadow the outer ones. A given of a
+        // block this body is not written in is a last resort: a body reached
+        // through a type declared there does not know its surroundings.
+        let (foreign, own): (Vec<_>, Vec<_>) = self
             .implicits
+            .outermost()
             .iter()
-            .enumerate()
-            .filter(|(_, (_, t))| normalize_type(t) == ty)
-            .collect();
-        let all = if all.is_empty() {
-            let provides = |t: &str| self.as_supertype(t, &ty).as_deref() == Some(ty.as_str());
-            let given = self.implicits.iter().enumerate();
-            given.filter(|(_, (_, t))| provides(t)).collect()
-        } else {
-            all
-        };
-        // The innermost scope's candidates shadow the outer ones.
-        let local: Vec<&(String, String)> = all
-            .iter()
-            .filter(|(i, _)| *i >= self.implicit_floor)
-            .map(|(_, h)| *h)
-            .collect();
-        let hits: Vec<&(String, String)> = if local.is_empty() {
-            all.iter().map(|(_, h)| *h).collect()
-        } else {
-            local
-        };
+            .partition(|(n, _)| self.block_givens.contains(n));
+        let scopes = self.implicits.scopes().map(|s| s.iter().collect());
+        let hits = scopes
+            .chain([own, foreign])
+            .map(|scope: Vec<&(String, String)>| self.candidates(&ty, &scope))
+            .find(|hits| !hits.is_empty())
+            .unwrap_or_default();
         if hits.is_empty() {
             if let Some(e) = self.conditional_instance(&ty, line, 0) {
                 return Ok(e);
@@ -6118,6 +6201,60 @@ impl Compiler {
                     .join(" and ")
             )),
         }
+    }
+
+    /// The givens of one scope that provide `ty`: those declared with it, else
+    /// those of a subtype.
+    fn candidates<'a>(
+        &self,
+        ty: &str,
+        scope: &[&'a (String, String)],
+    ) -> Vec<&'a (String, String)> {
+        let pick = |fits: &dyn Fn(&str) -> bool| -> Vec<&'a (String, String)> {
+            scope.iter().copied().filter(|(_, t)| fits(t)).collect()
+        };
+        let exact = pick(&|t| normalize_type(t) == ty);
+        if exact.is_empty() {
+            return pick(&|t| self.as_supertype(t, ty).as_deref() == Some(ty));
+        }
+        exact
+    }
+
+    /// The `scala.util.boundary` label a `using Label[T]` takes: the innermost
+    /// given one whose `T` is not known to differ.
+    fn boundary_label(&self, wanted: &str) -> Option<Expr> {
+        if !is_boundary_label(wanted) || self.classes.contains_key("Label") {
+            return None;
+        }
+        let differs = |t: &str| match (type_arg_of(t), type_arg_of(wanted)) {
+            (Some(a), Some(b)) => a != b && is_value_type(&a) && is_value_type(&b),
+            _ => false,
+        };
+        self.implicits
+            .iter()
+            .rev()
+            .find(|(_, t)| is_boundary_label(t) && !differs(t))
+            .map(|(n, _)| implicit_ref(n, 0))
+    }
+
+    /// The label a `break` leaves through: the innermost given one its `value`
+    /// fits.
+    fn break_label(&mut self, value: Option<&Expr>, line: u32) -> Result<(), String> {
+        let value = value.and_then(|v| self.static_type_name(v));
+        let wanted = value.map_or("Label".to_string(), |t| format!("Label[{t}]"));
+        let label = self.boundary_label(&wanted).ok_or_else(|| {
+            format!("scalars: `break` outside any `boundary` (no given Label) on line {line}")
+        })?;
+        self.expr(&label)
+    }
+
+    /// What the context function parameter `name` is applied to where it is
+    /// read: the givens of its parameter types. `None` for a plain by-name one.
+    fn context_givens(&self, name: &str) -> Result<Option<Vec<Expr>>, String> {
+        let ty = self.widths.get(name).and_then(|w| w.ty.as_deref());
+        ty.and_then(crate::parser::context_function)
+            .map(|(types, _)| types.iter().map(|t| self.resolve_implicit(t, 0)).collect())
+            .transpose()
     }
 
     /// The instance type `t` seen as the class that `wanted` names, when `t`'s
@@ -6652,6 +6789,7 @@ impl Compiler {
     fn implicit_ambiguity(&self, name: &str, args: &[Expr], line: u32) -> Option<String> {
         let (params, sig, captured) = self.func_sig.get(name)?;
         let visible = params.len().checked_sub(*captured)?;
+        let (args, _) = args.split_at(args.len().saturating_sub(*captured));
         let first = sig[..visible].iter().position(|p| p.implicit_clause)?;
         if args.len() != first {
             return None;
@@ -6669,6 +6807,15 @@ impl Compiler {
     }
 
     fn implicit_args(&self, name: &str, args: &[Expr]) -> Option<Vec<Expr>> {
+        // A lifted `def`'s captures trail the written arguments.
+        let (_, _, captured) = self.func_sig.get(name)?;
+        let (written, captures) = args.split_at(args.len().saturating_sub(*captured));
+        let mut filled = self.written_with_implicits(name, written)?;
+        filled.extend_from_slice(captures);
+        Some(filled)
+    }
+
+    fn written_with_implicits(&self, name: &str, args: &[Expr]) -> Option<Vec<Expr>> {
         let (params, sig, captured) = self.func_sig.get(name)?;
         let visible = params.len().checked_sub(*captured)?;
         let first = sig[..visible].iter().position(|p| p.implicit_clause)?;
@@ -6886,6 +7033,9 @@ impl Compiler {
         let (written, caps) = args.split_at(args.len() - ncap);
         let visible = params.len() - captured;
         let (params, sig) = (&params[..visible], &sig[..visible]);
+        let context = |p: &ParamSig| {
+            crate::parser::context_function(p.ty.as_deref()?).map(|(t, r)| (t, r.to_string()))
+        };
 
         let vararg_at = sig.iter().position(|p| p.vararg);
         let mut slots: Vec<Option<Expr>> = vec![None; visible];
@@ -6959,7 +7109,11 @@ impl Compiler {
                     }
                 }
             };
-            out.push(if p.by_name {
+            out.push(if let Some((types, _)) = context(p) {
+                let subst = self.infer_type_args(name, args);
+                let types: Vec<String> = types.iter().map(|t| substitute_type(t, &subst)).collect();
+                crate::parser::context_closure(&types, e)
+            } else if p.by_name {
                 Expr::Lambda {
                     params: Vec::new(),
                     body: Box::new(e),
@@ -7989,9 +8143,15 @@ impl Compiler {
             _ => return None,
         };
         let (params, sig, captured) = self.func_sig.get(&key)?;
-        if *captured != 0 || sig.iter().any(|p| p.vararg) {
+        if sig.iter().any(|p| p.vararg) {
             return None;
         }
+        let (params, sig) = (
+            &params[..params.len() - captured],
+            &sig[..params.len() - captured],
+        );
+        let first = &mut written[0];
+        let captures = first.split_off(first.len().checked_sub(*captured)?);
         let explicit: Vec<usize> = (0..params.len())
             .filter(|&i| (i == 0 || sig[i].clause_start) && !sig[i].implicit_clause)
             .collect();
@@ -8027,6 +8187,7 @@ impl Compiler {
                 });
             }
         }
+        merged.extend(captures);
         Some(match head {
             Expr::Method {
                 recv: r, name: m, ..
@@ -8066,20 +8227,20 @@ impl Compiler {
         }
         // `f(a)(b)(c)` is `apply` on `apply` on the call `f(a)`: fold the whole
         // chain, so every clause of a three-clause `def` reaches its parameters.
-        fn base_call(e: &Expr) -> Option<(&String, Vec<Expr>)> {
+        fn base_call(e: &Expr) -> Option<(&String, usize, Vec<Expr>)> {
             match e {
-                Expr::Call { name, args, .. } => Some((name, args.clone())),
+                Expr::Call { name, args, .. } => Some((name, args.len(), args.clone())),
                 Expr::Method {
                     recv, name, args, ..
                 } if name == "apply" => {
-                    let (callee, mut all) = base_call(recv)?;
+                    let (callee, first, mut all) = base_call(recv)?;
                     all.extend(args.iter().cloned());
-                    Some((callee, all))
+                    Some((callee, first, all))
                 }
                 _ => None,
             }
         }
-        let Some((callee, first)) = base_call(recv) else {
+        let Some((callee, head, first)) = base_call(recv) else {
             return self.uncurry_with_defaults(recv, args, line);
         };
         let Some(&arity) = self.func_arity.get(callee) else {
@@ -8090,6 +8251,10 @@ impl Compiler {
         }
         let mut all = first;
         all.extend_from_slice(args);
+        // A lifted `def`'s captures were appended to the first clause; they
+        // follow the last.
+        let captured = self.func_sig.get(callee).map_or(0, |(_, _, c)| *c);
+        all[head.checked_sub(captured)?..].rotate_left(captured);
         Some(Expr::Call {
             name: callee.clone(),
             args: all,
@@ -9433,8 +9598,7 @@ impl Compiler {
             }
         }
         self.emit_f32_params(&m.sig, 1);
-        let saved_clauses = self.enter_member_clauses(m);
-        self.push_ctor_implicits(cd);
+        let saved_clauses = self.enter_member_clauses(m, Some(cd));
         let saved_class = self.current_class.take();
         // The field set is the *flattened* one, so a method inherited into a
         // subclass and a trait method alike see every field the instance holds.
@@ -9469,36 +9633,38 @@ impl Compiler {
     /// Put a member `def`'s by-name parameters (each a thunk every read forces)
     /// and its implicit clause in scope for its body, answering what
     /// [`Self::leave_member_clauses`] restores.
-    fn enter_member_clauses(&mut self, m: &Func) -> MemberClauses {
+    fn enter_member_clauses(&mut self, m: &Func, class: Option<&ClassDecl>) -> MemberClauses {
         let thunks = m.params.iter().zip(&m.sig).filter(|(_, s)| s.by_name);
         let by_name = thunks.map(|(p, _)| p.clone()).collect();
         let saved = MemberClauses {
             by_name: std::mem::replace(&mut self.by_name, by_name),
             implicits: self.implicits.clone(),
-            floor: self.implicit_floor,
         };
-        self.implicit_floor = self.implicits.len();
+        if let Some(cd) = class {
+            self.push_ctor_implicits(cd);
+        }
         self.push_implicit_params(&m.params, &m.sig, m.captured);
         saved
     }
 
     /// The constructor's implicit parameters are givens throughout the class,
-    /// and so are those of the `def` a local class is declared in.
+    /// and so are those of the block a local class is declared in.
     fn push_ctor_implicits(&mut self, cd: &ClassDecl) {
-        let outer = cd.captures.iter().filter(|c| c.given);
-        let outer = outer.filter_map(|c| Some((c.name.clone(), c.ty.clone()?)));
-        self.implicits.extend(outer);
+        for c in &cd.captures {
+            if let (Some(given), Some(ty)) = (&c.given, &c.ty) {
+                self.implicits.nest([(given.clone(), ty.clone())]);
+            }
+        }
         if let Some(clause) = self.ctor_implicits.get(&cd.name) {
             let given = cd.params.iter().zip(&clause.param_tys).skip(clause.first);
-            let given = given.filter_map(|(p, ty)| Some((p.clone(), ty.clone()?)));
-            self.implicits.extend(given);
+            self.implicits
+                .nest(given.filter_map(|(p, ty)| Some((p.clone(), ty.clone()?))));
         }
     }
 
     fn leave_member_clauses(&mut self, saved: MemberClauses) {
         self.by_name = saved.by_name;
         self.implicits = saved.implicits;
-        self.implicit_floor = saved.floor;
     }
 
     /// Emit an object method as the `Name$method` subroutine (no `this`); the
@@ -9535,7 +9701,7 @@ impl Compiler {
             self.b.emit(Op::SetSlot(i as u16), 0);
         }
         self.emit_f32_params(&m.sig, 0);
-        let saved_clauses = self.enter_member_clauses(m);
+        let saved_clauses = self.enter_member_clauses(m, None);
         let saved_obj = self.current_object.take();
         let saved_ret = std::mem::replace(&mut self.ret_conv, declared_conv(m.ret_ty.as_deref()));
         self.current_object = Some(od.name.clone());
@@ -9637,6 +9803,24 @@ impl Compiler {
                 let filled = self.instance_call(call, targs, line);
                 return self.expr(filled.as_ref().unwrap_or(call));
             }
+        }
+        if name == crate::parser::CONTEXT_LITERAL {
+            return self.expr(&args[0]);
+        }
+        if name == crate::parser::BOUNDARY_LABEL {
+            return self.break_label(args.first(), line);
+        }
+        if let (crate::parser::GIVEN_MARK, [Expr::Var(given), Expr::Str(ty), outer @ ..]) =
+            (name, args)
+        {
+            let given = (given.clone(), ty.clone());
+            if outer.is_empty() {
+                self.implicits.nest([given]);
+            } else {
+                self.implicits.nest_outside(given);
+            }
+            self.emit_unit(line);
+            return Ok(());
         }
         // `(e, "T")` — `e`, its type known only to the type naming.
         if name == crate::parser::TYPED {
@@ -9994,6 +10178,17 @@ impl Compiler {
                     return self.method(&callee, "apply", args, line);
                 }
             }
+            // `body(x)` on a context function parameter applies what it answers;
+            // `body(using c)` passes its given, which the load below does.
+            if self.by_name.contains(name) {
+                let ty = self.widths.get(name).and_then(|w| w.ty.as_deref());
+                let explicit = ty
+                    .and_then(crate::parser::context_function)
+                    .is_some_and(|(ts, r)| ts.len() == args.len() && !r.contains("=>"));
+                if !explicit {
+                    return self.method(&callee, "apply", args, line);
+                }
+            }
             let place = self.resolve_place(name);
             self.emit_load(place);
             // A `lazy val` holding a function (`lazy val g: Int => Int = …`)
@@ -10054,7 +10249,8 @@ impl Compiler {
         }
         // `Predef.identity(e)` is `e`; every binding above has had its chance
         // to shadow it.
-        if name == "identity" && args.len() == 1 {
+        // `locally { … }` is `identity` for a block.
+        if matches!(name, "identity" | "locally") && args.len() == 1 {
             return self.expr(&args[0]);
         }
         // `C(args)` for a PLAIN class is `new C(args)`: Scala 3's creator
@@ -10363,7 +10559,6 @@ impl Compiler {
         // it was handed, not to anything in the enclosing scope — where `A` is
         // not even known. Scoped like `widths`: pushed here, restored on exit.
         let saved_implicits = self.implicits.clone();
-        let saved_floor = std::mem::replace(&mut self.implicit_floor, self.implicits.len());
         self.push_implicit_params(&f.params, &f.sig, f.captured);
 
         let saved_ret = std::mem::replace(&mut self.ret_conv, declared_conv(f.ret_ty.as_deref()));
@@ -10381,7 +10576,6 @@ impl Compiler {
         self.widths = saved_widths;
         self.by_name = saved_by_name;
         self.implicits = saved_implicits;
-        self.implicit_floor = saved_floor;
         Ok(())
     }
 
@@ -10406,16 +10600,15 @@ impl Compiler {
         saved
     }
 
-    /// Add a body's own `using` parameters to the implicit scope.
+    /// Open the implicit scope of a body's own `using` parameters.
     fn push_implicit_params(&mut self, params: &[String], sig: &[ParamSig], captured: usize) {
         let visible = params.len().saturating_sub(captured);
-        for i in 0..visible {
-            if sig[i].implicit_clause {
-                if let Some(ty) = sig[i].ty.as_deref() {
-                    self.implicits.push((params[i].clone(), ty.to_string()));
-                }
-            }
-        }
+        let clause = params[..visible]
+            .iter()
+            .zip(sig)
+            .filter(|(_, s)| s.implicit_clause);
+        self.implicits
+            .nest(clause.filter_map(|(p, s)| Some((p.clone(), s.ty.clone()?))));
     }
 
     /// Compile a statement list in tail position: every leading statement is a
@@ -10427,10 +10620,13 @@ impl Compiler {
             self.emit_return_unit(0);
             return Ok(());
         };
+        let depth = self.implicits.starts.len();
         for s in init {
             self.stmt(s)?;
         }
-        self.tail_stmt(last)
+        self.tail_stmt(last)?;
+        self.implicits.unnest(depth);
+        Ok(())
     }
 
     fn tail_stmt(&mut self, s: &Stmt) -> Result<(), String> {
@@ -12339,6 +12535,20 @@ fn is_collection_companion(e: &Expr) -> bool {
     }
 }
 
+/// Whether `ty` is `scala.util.boundary.Label[T]`.
+fn is_boundary_label(ty: &str) -> bool {
+    matches!(base_type(ty).as_str(), "Label" | "boundary.Label")
+}
+
+/// Whether `ty` is a final value class or `String`, so that two of them
+/// written differently are different types.
+fn is_value_type(ty: &str) -> bool {
+    matches!(
+        ty,
+        "Int" | "Long" | "Double" | "Boolean" | "Char" | "String" | "Unit"
+    )
+}
+
 /// `args` in parameter order for a callee whose explicit clause FOLLOWS an
 /// implicit one (`def f(using c: Cf)(x: Int)`) when they fill exactly the
 /// explicit parameters; each implicit position holds a placeholder.
@@ -12674,7 +12884,7 @@ fn simple_type_name_of(ty: &str) -> &str {
 
 /// The top-level comma-separated parts of a type-argument list (`String, Map[A,
 /// B]` is two parts).
-fn split_type_args(s: &str) -> Vec<&str> {
+pub(crate) fn split_type_args(s: &str) -> Vec<&str> {
     let (mut depth, mut start, mut out) = (0usize, 0usize, Vec::new());
     for (i, c) in s.char_indices() {
         match c {
@@ -13123,7 +13333,7 @@ fn declared_element_width(ty: &str) -> NumTy {
 /// Replace each type parameter in `ty` with what it was inferred to be.
 /// `Sh[A]` with `A = Int` becomes `Sh[Int]`; a parameter with no binding is
 /// left alone, and the resolution that follows then reports it unresolved.
-fn substitute_type(ty: &str, subst: &[(String, String)]) -> String {
+pub(crate) fn substitute_type(ty: &str, subst: &[(String, String)]) -> String {
     let mut out = String::with_capacity(ty.len());
     let mut word = String::new();
     for ch in ty.chars() {

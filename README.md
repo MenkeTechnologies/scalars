@@ -133,7 +133,7 @@ JIT of its own; it is a pure frontend over the shared engine. Highlights:
   `summon[T]` and Predef's `implicitly[T]` (an `Ordering[T]` with no given in
   scope resolving to the standard library's), context bounds (`[A: Sh]`, `[A:
   {Sh, Eq as e}]`), conditional givens (`given [A: Sh] => Sh[List[A]]`, or with a
-  `using` clause), `extension` methods — members of a type class included — and
+  `using` clause), context functions (`Ctx ?=> T`), `extension` methods — members of a type class included — and
   `implicit class`es dispatched on the receiver's type — a generic receiver
   (`extension [A](a: A)`), a tuple or a collection receiver included — and implicit conversions applied where Scala applies
   them. A type-class instance is a singleton `object`, which already works as a
@@ -427,8 +427,10 @@ Implemented and checked against the reference `scala`:
   imported (`import scala.util.boundary, boundary.break`) or written
   `boundary.break(v)`; the qualified `scala.util.boundary` / `util.boundary`
   spellings need no import. Lowered as the library implements it: `break(v)` throws
-  a `boundary.Break` carrying its block's label and `v`, and the lexically
-  innermost `boundary` catches its own label and answers `v`. `Break` is a
+  a `boundary.Break` carrying a label and `v`, and the `boundary` owning the
+  label answers `v`. The label is a given of the block, so it also reaches a
+  `using Label[T]` clause or a context function (`optional { a.? + b.? }`).
+  `Break` is a
   `RuntimeException`, so a `catch { case e: Exception }` between the two DOES
   catch it, as in Scala; a `break` with no enclosing `boundary` is refused.
 - **Expressions** — integer / floating / string (including the triple-quoted

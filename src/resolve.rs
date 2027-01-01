@@ -71,7 +71,13 @@ pub fn resolve(prog: &mut Program) -> Result<(), String> {
             l.tag.clone(),
             Sig {
                 name: name.clone(),
-                params: l.params.clone(),
+                params: l
+                    .params
+                    .iter()
+                    .zip(&l.sig)
+                    .filter(|(_, s)| !s.implicit_clause)
+                    .map(|(p, _)| p.clone())
+                    .collect(),
                 captures: l.captures.clone(),
                 refs: l.refs.clone(),
             },
@@ -118,6 +124,9 @@ struct Scope {
     /// bindings are program globals and therefore never captured.
     frame: u32,
     names: HashMap<String, Binding>,
+    /// The givens it declares, `(source name, type)`: a parameter clause's, or
+    /// a block's so far.
+    givens: Vec<(String, String)>,
 }
 
 /// One hoisted block-local `def`.
@@ -200,6 +209,7 @@ struct Edge {
 /// The final shape of a lifted `def`, for the call-site rewrite.
 struct Sig {
     name: String,
+    /// The parameters a call writes, those of an implicit clause left out.
     params: Vec<String>,
     captures: Vec<String>,
     /// The subset of `captures` passed by reference (see [`Lifted::refs`]).
@@ -263,6 +273,7 @@ impl Resolver {
                 .iter()
                 .map(|f| (f.name.clone(), Binding::Fun(f.name.clone())))
                 .collect(),
+            givens: Vec::new(),
         };
         Resolver {
             scopes: vec![global],
@@ -288,6 +299,7 @@ impl Resolver {
         self.scopes.push(Scope {
             frame,
             names: HashMap::new(),
+            givens: Vec::new(),
         });
     }
 
@@ -307,7 +319,34 @@ impl Resolver {
             })
             .collect();
         self.frames.push(self.scopes.len());
-        self.scopes.push(Scope { frame, names });
+        self.scopes.push(Scope {
+            frame,
+            names,
+            givens: Vec::new(),
+        });
+    }
+
+    /// Record the given a [`crate::parser::GIVEN_MARK`] statement declares in
+    /// this block.
+    fn note_given(&mut self, s: &Stmt) {
+        if let StmtKind::Expr(Expr::Call { name, args, .. }) = &s.kind {
+            if let (crate::parser::GIVEN_MARK, [Expr::Var(n), Expr::Str(ty)]) =
+                (name.as_str(), args.as_slice())
+            {
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.givens.push((n.clone(), ty.clone()));
+                }
+            }
+        }
+    }
+
+    /// Record the `using` parameters of the frame just opened.
+    fn note_using(&mut self, params: &[String], sig: &[ParamSig]) {
+        let using = params.iter().zip(sig).filter(|(_, s)| s.implicit_clause);
+        let givens = using.filter_map(|(p, s)| Some((p.clone(), s.ty.clone()?)));
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.givens.extend(givens);
+        }
     }
 
     fn pop_scope(&mut self) {
@@ -492,6 +531,7 @@ impl Resolver {
         for f in &mut prog.functions {
             let params = f.params.clone();
             self.push_frame(params);
+            self.note_using(&f.params, &f.sig);
             self.walk_block(&mut f.body)?;
             self.pop_frame();
         }
@@ -516,6 +556,7 @@ impl Resolver {
                     .chain(c.field_names.iter().cloned())
                     .collect();
                 self.push_frame(names);
+                self.note_using(&m.params, &m.sig);
                 self.walk_block(&mut m.body)?;
                 self.pop_frame();
             }
@@ -524,6 +565,7 @@ impl Resolver {
             self.walk_block(&mut o.body)?;
             for m in &mut o.methods {
                 self.push_frame(m.params.clone());
+                self.note_using(&m.params, &m.sig);
                 self.walk_block(&mut m.body)?;
                 self.pop_frame();
             }
@@ -616,8 +658,18 @@ impl Resolver {
                     }
                     self.lifted[li].sig = sig;
                     let mut body = std::mem::take(&mut f.body);
+                    // The givens around the `def` stay in scope in its body, as
+                    // captures where they are locals.
+                    let givens = self.scopes.iter().flat_map(|s| &s.givens);
+                    body.splice(
+                        0..0,
+                        givens
+                            .filter(|(n, _)| !f.params.contains(n))
+                            .map(|(n, ty)| crate::parser::given_mark(n.clone(), ty.clone(), true)),
+                    );
                     let params = f.params.clone();
                     self.push_frame(params);
+                    self.note_using(&f.params, &f.sig);
                     self.lifted[li].scope_base = self.scopes.len() - 1;
                     self.lift_stack.push(li);
                     let res = self.walk_block(&mut body);
@@ -626,7 +678,10 @@ impl Resolver {
                     res?;
                     self.lifted[li].body = body;
                 }
-                _ => self.walk_stmt(s)?,
+                _ => {
+                    self.note_given(s);
+                    self.walk_stmt(s)?
+                }
             }
         }
         stmts.retain(|s| !matches!(s.kind, StmtKind::DefDecl(_)));

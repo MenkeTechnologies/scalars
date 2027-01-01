@@ -155,6 +155,17 @@ pub enum Tok {
 }
 
 impl Tok {
+    /// Whether this is a function literal's arrow, `=>` or `?=>`.
+    pub fn is_arrow(&self) -> bool {
+        match self {
+            Tok::FatArrow => true,
+            Tok::Op(o) => o == CONTEXT_ARROW,
+            _ => false,
+        }
+    }
+}
+
+impl Tok {
     /// Whether a token can be the *last* token of a statement/expression — a
     /// precondition for a following line break to act as a separator.
     fn can_end(&self) -> bool {
@@ -723,7 +734,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
         // than the operator matched is a name of the program's own (`|>`,
         // `<*>`, `:=`).
         let run = operator_run(&src[i..]);
-        let (kind, adv) = if run.len() > adv && !reserved_run(run) {
+        let (kind, adv) = if run == CONTEXT_ARROW || run.len() > adv && !reserved_run(run) {
             (Tok::Op(run.to_string()), run.len())
         } else {
             (kind, adv)
@@ -738,6 +749,7 @@ pub fn lex(src: &str) -> Result<Vec<Token>, String> {
         quoted: false,
     });
     starts.push(None);
+    context_vals(&mut out);
     Ok(optional_braces(out, &starts))
 }
 
@@ -954,7 +966,7 @@ fn colon_lambda_ahead(toks: &[Token], starts: &[Option<u32>], colon: usize, inde
         }
         _ => return false,
     }
-    if toks.get(j).map(|t| &t.kind) != Some(&Tok::FatArrow) || starts.get(j) != Some(&None) {
+    if !toks.get(j).is_some_and(|t| t.kind.is_arrow()) || starts.get(j) != Some(&None) {
         return false;
     }
     let body = (j + 1..toks.len()).find(|&k| toks[k].kind != Tok::Newline);
@@ -993,6 +1005,7 @@ fn opens_region(kind: &Tok, head: Option<&Tok>) -> bool {
     match kind {
         // `type T =` names a type, not a block.
         Tok::Assign => !matches!(head, Some(Tok::Ident(w)) if w == "type"),
+        Tok::Op(o) if o == CONTEXT_ARROW => true,
         Tok::FatArrow
         | Tok::Match
         | Tok::Try
@@ -1013,6 +1026,38 @@ fn opens_region(kind: &Tok, head: Option<&Tok>) -> bool {
         _ => false,
     }
 }
+
+/// `val f: Ctx ?=> T = e` means what `def f: Ctx ?=> T = e` does, the function
+/// running `e` at each use; it is read as one.
+fn context_vals(toks: &mut [Token]) {
+    for i in 0..toks.len() {
+        let typed = toks[i].kind == Tok::Val
+            && matches!(toks.get(i + 1).map(|t| &t.kind), Some(Tok::Ident(_)))
+            && toks.get(i + 2).is_some_and(|t| t.kind == Tok::Colon);
+        if !typed {
+            continue;
+        }
+        let mut depth = 0i32;
+        let contextual = toks[i + 3..]
+            .iter()
+            .take_while(|t| !matches!(t.kind, Tok::Assign | Tok::Newline | Tok::Semi | Tok::Eof))
+            .any(|t| {
+                match &t.kind {
+                    Tok::LBracket | Tok::LParen => depth += 1,
+                    Tok::RBracket | Tok::RParen => depth -= 1,
+                    Tok::Op(o) => return depth == 0 && o == CONTEXT_ARROW,
+                    _ => {}
+                }
+                false
+            });
+        if contextual {
+            toks[i].kind = Tok::Def;
+        }
+    }
+}
+
+/// The arrow of a context function, `Ctx ?=> T`.
+pub const CONTEXT_ARROW: &str = "?=>";
 
 /// The operator characters `s` starts with, up to a comment opening among them.
 fn operator_run(s: &str) -> &str {

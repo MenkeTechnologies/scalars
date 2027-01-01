@@ -1280,6 +1280,28 @@ reported as parse/compile errors, never silently mis-run.
   under its package.
 - **A `using` clause may come before an explicit one** (`def f(using c: Cfg)(x:
   Int)`, called `f(5)` or `f(using Cfg(1))(5)`).
+- **Context functions.** A parameter `body: Ctx ?=> T` takes its argument as a
+  function of the given (`table { row { cell("a") } }`), reading `body` applies
+  it to the `Ctx` in scope and `body(using c)` to `c`; `c ?=> e` names the
+  given. A `def` or `val` of a context function type runs its body at each use.
+  A parameterized alias (`type InCtx[T] = Ctx ?=> T`) expands where it is
+  applied, an `opaque` one does not. A context function held in a collection or
+  a class parameter is not modelled.
+- **A given declared in a block is in scope in that block**, nested ones
+  shadowing outer ones and each `using` clause or context function between; a
+  local `def` or class sees those of the blocks around it, and an alias given
+  there is initialized at its first use. It enters scope at its declaration,
+  where Scala has it in scope in the whole block: a use ABOVE it takes an outer
+  given of the type.
+- **`scala.util.boundary`** takes `boundary[T]` and `boundary { l ?=> … }`, and
+  its `Label` is a given of the block: a `using Label[T]` clause or a context
+  function receives it, `break(v)(using l)` names it, and a literal or a typed
+  name passed to `break` skips an inner label of another primitive type.
+- **A local `def`'s captures follow every clause.** `def add(a: Int)(b: Int) =
+  a + b + k` inside a `def` with a local `k` passed `k` as `b` in `add(1)(2)`,
+  and one with a `using` clause passed it as the instance. `L()` on a local
+  class supplies its captures as `new L` does; it threw a
+  `NullPointerException`.
 
 ## Not implemented (parse errors / unresolved today)
 
@@ -1576,7 +1598,7 @@ reported as parse/compile errors, never silently mis-run.
   What follows from text-matching: subtyping only between type classes that
   pass their argument on (a `Monoid[Int]` answers a `using Semigroup[Int]`; a
   `given Dog` does not answer a `using Animal`), no variance, no implicit priority
-  ordering beyond "exactly one candidate or it is ambiguous", and no
+  ordering beyond "exactly one candidate in the innermost scope that has one, or it is ambiguous", and no
   companion-object search — a given must be in the program's own scope.
 
   A real MEMBER of the receiver wins over an extension of the same name, as in
@@ -1829,9 +1851,7 @@ reported as parse/compile errors, never silently mis-run.
   arity it is applied), `Function.const` (its argument evaluated once) and
   `Function.chain` are modelled, and so is a trailing application folded into
   any of them or `Function.tupled` (`Function.tupled(f)((1, 2))`).
-  Still open: a `break` whose `Label` arrives through a `using` parameter
-  rather than lexically is refused (`break` outside any `boundary`), and so is
-  `boundary[T]` with an explicit type argument; `println(this)` in the entry
+  Still open: `println(this)` in the entry
   object prints `Main@0` where Scala prints the unreproducible identity form
   `Main$@<hash>`.
 - **Found by the October 2026 Scala 3 feature sweep.** Each failed to compile

@@ -11,7 +11,7 @@
 //! explicit `;` (see the lexer).
 
 use crate::ast::*;
-use crate::lexer::{Tok, Token};
+use crate::lexer::{Tok, Token, CONTEXT_ARROW};
 use std::collections::{HashMap, HashSet};
 
 /// The synthetic call `new Array[T](n)` desugars to; lowered by
@@ -80,6 +80,10 @@ pub const IMMUTABLE_QUEUE: &str = "immutable.Queue";
 /// The throwable a `scala.util.boundary` `break` raises — `scala.util.boundary$Break`,
 /// a `RuntimeException`. Spelled with the `$` so no program name can collide.
 pub const BOUNDARY_BREAK: &str = "boundary$Break";
+/// The internal call answering the `Label` a `break` leaves through: the
+/// innermost given one the value fits. Its argument is that value, when it is a
+/// literal or a name.
+pub const BOUNDARY_LABEL: &str = " boundary$label";
 
 /// Parse Scala `src` into a [`Program`].
 pub fn parse(src: &str) -> Result<Program, String> {
@@ -106,17 +110,17 @@ struct Parser {
     objects: Vec<ObjectDecl>,
     /// What each `import`'s named selectors bind — see [`Program::imports`].
     imports: HashMap<String, Vec<String>>,
-    /// The labels of the `scala.util.boundary { … }` blocks enclosing the
-    /// token being parsed, innermost last. A `break(v)` targets the last one,
-    /// as the `Label` given Scala resolves lexically does.
-    boundaries: Vec<i64>,
-    /// The label the next `boundary` takes.
-    boundary_seq: i64,
+    /// How many `scala.util.boundary` blocks were read, which numbers their labels.
+    boundary_seq: usize,
     /// The package paths a WILDCARD `import` opened — see
     /// [`Program::import_wildcards`].
     wildcards: Vec<Vec<String>>,
     /// `implicit val NAME: TY` declarations — see [`Program::implicits`].
     implicits: Vec<(String, String)>,
+    /// The givens the statement just parsed declared, for [`Self::block`].
+    fresh_givens: Vec<(String, String)>,
+    /// See [`Program::block_givens`].
+    block_givens: HashSet<String>,
     /// `extension` declarations — see [`Program::extensions`].
     extensions: Vec<(String, String, String)>,
     /// See [`Program::member_extensions`].
@@ -156,7 +160,7 @@ struct Parser {
     /// written name (`Double`, `List[Int]`), so an alias has to be substituted
     /// where it is read — otherwise `val x: Num = 3` with `type Num = Double`
     /// loses the `Double` and prints `3`.
-    type_aliases: HashMap<String, String>,
+    type_aliases: HashMap<String, (Vec<String>, String)>,
     /// The `def`s declared with an EMPTY first parameter clause and more after
     /// it (`def m()(x: Int)`) — collected by [`scan_empty_first_clause`]. Only
     /// for these does `o.m()(5)` supply one call's two clauses; for any other
@@ -193,10 +197,11 @@ impl Parser {
             classes: Vec::new(),
             objects: Vec::new(),
             imports: HashMap::new(),
-            boundaries: Vec::new(),
             boundary_seq: 0,
             wildcards: Vec::new(),
             implicits: Vec::new(),
+            fresh_givens: Vec::new(),
+            block_givens: HashSet::new(),
             extensions: Vec::new(),
             member_extensions: Vec::new(),
             class_tparams: HashMap::new(),
@@ -746,6 +751,7 @@ impl Parser {
             imports: std::mem::take(&mut self.imports),
             import_wildcards: std::mem::take(&mut self.wildcards),
             implicits: std::mem::take(&mut self.implicits),
+            block_givens: std::mem::take(&mut self.block_givens),
             extensions: std::mem::take(&mut self.extensions),
             member_extensions: std::mem::take(&mut self.member_extensions),
             class_tparams: std::mem::take(&mut self.class_tparams),
@@ -2075,6 +2081,24 @@ impl Parser {
             self.advance();
             ret_ty = Some(self.type_ref()?);
         }
+        // `def f(x: A): Ctx ?=> B` is `def f(x: A)(using Ctx): B`.
+        let mut contextual = None;
+        if let Some((types, result)) = ret_ty.as_deref().and_then(context_function) {
+            let names: Vec<String> = (0..types.len())
+                .map(|i| format!("using${}", params.len() + i))
+                .collect();
+            for (i, ty) in types.into_iter().enumerate() {
+                params.push(names[i].clone());
+                sig.push(ParamSig {
+                    ty: Some(ty),
+                    implicit_clause: true,
+                    clause_start: i == 0,
+                    ..ParamSig::default()
+                });
+            }
+            contextual = Some(names);
+            ret_ty = Some(result.to_string());
+        }
         // A context bound is a `using` parameter with no name of its own, so
         // one is synthesized. It goes LAST, after every written clause, which
         // is where Scala puts it.
@@ -2107,6 +2131,25 @@ impl Parser {
             self.block()?
         } else {
             vec![self.statement()?]
+        };
+        let body = match (contextual, body.as_slice()) {
+            // `= c ?=> e` names the synthesized parameters.
+            (
+                Some(names),
+                [Stmt {
+                    kind: StmtKind::Expr(Expr::Call { name, args, line }),
+                    ..
+                }],
+            ) if name == CONTEXT_LITERAL => vec![Stmt {
+                line: *line,
+                kind: StmtKind::Expr(Expr::Method {
+                    recv: Box::new(args[0].clone()),
+                    name: "apply".to_string(),
+                    args: names.into_iter().map(Expr::Var).collect(),
+                    line: *line,
+                }),
+            }],
+            _ => body,
         };
         Ok(Func {
             name,
@@ -2194,8 +2237,12 @@ impl Parser {
                     // `x: => Int` — a by-name parameter. `type_ref` folds the
                     // arrow into the type string, so the leading `=>` is the
                     // marker.
+                    // A context function parameter (`body: Ctx ?=> T`) is a thunk
+                    // as well, one taking the givens its argument reads.
                     ps.by_name = self.is(&Tok::FatArrow);
-                    ps.ty = Some(self.type_ref()?);
+                    let ty = self.type_ref()?;
+                    ps.by_name |= context_function(&ty).is_some();
+                    ps.ty = Some(ty);
                     // `xs: Int*` — a repeated parameter.
                     if self.is(&Tok::Star) {
                         self.advance();
@@ -2355,11 +2402,14 @@ impl Parser {
     /// declares exactly what `class C(…)` beside the object would.
     fn block(&mut self) -> Result<Vec<Stmt>, String> {
         let outer_aliases = self.type_aliases.clone();
+        let outer_givens = std::mem::take(&mut self.fresh_givens);
         let mut out = Vec::new();
         self.skip_seps();
         while !self.is(&Tok::RBrace) && !self.is(&Tok::Eof) {
             self.skip_annotations();
             let (first, line) = (self.declared.len(), self.line());
+            let at = out.len();
+            let alias = matches!(self.peek(), Tok::Ident(w) if w == "given");
             // A block-local `enum` joins the flat type namespace exactly as a
             // block-local `case class` does.
             if self.at_enum_start() {
@@ -2373,16 +2423,36 @@ impl Parser {
             let types = self.declared.split_off(first);
             if !types.is_empty() {
                 self.local_types.extend(types.iter().cloned());
-                let at = out.len().saturating_sub(1);
                 let mark = Stmt {
                     line,
                     kind: StmtKind::TypeDecl(types),
                 };
                 out.insert(at, mark);
             }
+            // An alias given is initialized at its first use.
+            if let Some(Stmt {
+                kind:
+                    StmtKind::Local {
+                        is_lazy,
+                        init: Some(init),
+                        ..
+                    },
+                ..
+            }) = out.last_mut().filter(|_| alias)
+            {
+                *is_lazy = !matches!(
+                    init,
+                    Expr::Int(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Lambda { .. }
+                );
+            }
+            for (name, ty) in std::mem::take(&mut self.fresh_givens) {
+                self.block_givens.insert(name.clone());
+                out.push(given_mark(name, ty, false));
+            }
             self.skip_seps();
         }
         self.eat(&Tok::RBrace)?;
+        self.fresh_givens = outer_givens;
         self.type_aliases = outer_aliases;
         Ok(out)
     }
@@ -2644,19 +2714,6 @@ impl Parser {
             || self.wildcards.iter().any(|w| w == &["scala", "util"])
     }
 
-    /// `boundary { body }` — Scala 3's `scala.util.boundary`. The library
-    /// implements it with an exception: the block's `Label` is a fresh object,
-    /// `break(v)` throws a `boundary.Break(label, v)`, and `boundary` catches
-    /// a `Break` whose label is its own and answers its value. That is exactly
-    /// the desugar here, with an integer label standing for the object:
-    ///
-    /// `try { body } catch { case b: Break if b.label == N => b.value }`
-    ///
-    /// The label and value ride in the throwable's `cause` slot as a pair, so
-    /// a `Break` that is not this block's own (an inner block's label leaving
-    /// through a lambda) fails the guard and keeps unwinding. Because `Break`
-    /// is a `RuntimeException`, an intervening `catch { case e: Exception }`
-    /// catches it, and a `finally` on the way out runs — both as in Scala.
     /// How many tokens of a qualified `scala.util.` / `util.` prefix stand
     /// before a `boundary` identifier at the cursor — 4 for
     /// `scala . util . boundary`, 2 for `util . boundary` — or `None` when the
@@ -2673,16 +2730,65 @@ impl Parser {
         None
     }
 
+    /// Whether a `boundary` at the cursor opens a block: `boundary { … }`,
+    /// `boundary[T] { … }` or `boundary(e)`.
+    fn at_boundary_block(&self, at: usize) -> bool {
+        matches!(
+            self.peek_at(at + 1),
+            Tok::LBrace | Tok::LBracket | Tok::LParen
+        )
+    }
+
+    /// `boundary { body }` — Scala 3's `scala.util.boundary`. The library
+    /// implements it with an exception: the block's `Label` is a fresh object,
+    /// `break(v)` throws a `boundary.Break(label, v)`, and `boundary` catches
+    /// a `Break` whose label is its own and answers its value. That is exactly
+    /// the desugar here:
+    ///
+    /// `{ val l: Label[T] = new Object; try { body } catch { case b: Break if
+    /// b.label == l => b.value } }`
+    ///
+    /// The label is a given of that block, so a `using
+    /// Label[T]` clause finds it. Label and value ride in the throwable's
+    /// `cause` slot as a pair, so a `Break` that is not this block's own fails
+    /// the guard and keeps unwinding. Because `Break` is a `RuntimeException`,
+    /// an intervening `catch { case e: Exception }` catches it, and a `finally`
+    /// on the way out runs — both as in Scala.
     fn boundary_block(&mut self) -> Result<Expr, String> {
+        let line = self.line();
         self.advance(); // boundary
-        self.advance(); // {
-        let label = self.boundary_seq;
+        let ty = if self.is(&Tok::LBracket) {
+            self.advance();
+            let ty = self.type_ref()?;
+            self.eat(&Tok::RBracket)?;
+            format!("Label[{ty}]")
+        } else {
+            "Label".to_string()
+        };
         self.boundary_seq += 1;
-        self.boundaries.push(label);
-        let body = self.block();
-        self.boundaries.pop();
-        let body = body?;
-        let caught = format!("$break{label}");
+        let label = format!("$label{}", self.boundary_seq);
+        let caught = format!("$break{}", self.boundary_seq);
+        let body = if self.is(&Tok::LParen) {
+            self.arg_list().map(|mut args| args.pop())
+        } else {
+            self.brace_arg().map(Some)
+        };
+        let body = match body? {
+            // `boundary { l ?=> … }` names the label.
+            Some(Expr::Call { name, mut args, .. }) if name == CONTEXT_LITERAL => Expr::Method {
+                recv: Box::new(args.remove(0)),
+                name: "apply".to_string(),
+                args: vec![Expr::Var(label.clone())],
+                line,
+            },
+            Some(e) => e,
+            None => Expr::Tuple(Vec::new()),
+        };
+        let statement = |kind: StmtKind| Stmt { line, kind };
+        let body = match body {
+            Expr::Block(stmts) => stmts,
+            e => vec![statement(StmtKind::Expr(e))],
+        };
         let payload = |field: &str| Expr::Method {
             recv: Box::new(Expr::Method {
                 recv: Box::new(Expr::Var(caught.clone())),
@@ -2697,42 +2803,57 @@ impl Parser {
         let guard = Expr::Binary {
             op: BinOp::Eq,
             lhs: Box::new(payload("_1")),
-            rhs: Box::new(Expr::Int(label)),
+            rhs: Box::new(Expr::Var(label.clone())),
         };
-        Ok(Expr::Try {
-            body,
-            catches: vec![MatchArm {
-                pat: Pattern::Typed {
-                    name: caught.clone(),
-                    ty: BOUNDARY_BREAK.to_string(),
-                },
-                guard: Some(guard),
-                body: vec![Stmt {
-                    line: 0,
-                    kind: StmtKind::Expr(payload("_2")),
+        Ok(Expr::Block(vec![
+            statement(StmtKind::Local {
+                name: label.clone(),
+                ty: Some(ty.clone()),
+                init: Some(Expr::New {
+                    name: "Object".to_string(),
+                    args: Vec::new(),
+                    line,
+                }),
+                is_val: true,
+                is_lazy: false,
+            }),
+            given_mark(label, ty, false),
+            statement(StmtKind::Expr(Expr::Try {
+                body,
+                catches: vec![MatchArm {
+                    pat: Pattern::Typed {
+                        name: caught.clone(),
+                        ty: BOUNDARY_BREAK.to_string(),
+                    },
+                    guard: Some(guard),
+                    body: vec![Stmt {
+                        line: 0,
+                        kind: StmtKind::Expr(payload("_2")),
+                    }],
                 }],
-            }],
-            finalizer: None,
-        })
+                finalizer: None,
+            })),
+        ]))
     }
 
-    /// `break(v)` / `break()` / `break` at the `break` token: throw the
-    /// innermost enclosing `boundary`'s `Break` carrying `v` (`()` when
-    /// absent). Outside any `boundary` there is no `Label` in scope, which is
-    /// Scala's compile error too.
+    /// `break(v)` / `break()` / `break` at the `break` token: throw the `Break`
+    /// of the innermost given `Label` (see [`BOUNDARY_LABEL`]), or of the one
+    /// passed in `break(v)(using l)`, carrying `v` (`()` when absent).
     fn boundary_break(&mut self) -> Result<Expr, String> {
         let line = self.line();
         self.advance(); // break
-        let Some(&label) = self.boundaries.last() else {
-            return Err(format!(
-                "scalars: `break` outside any `boundary` (no given Label) on line {line}"
-            ));
-        };
-        let mut args = if self.is(&Tok::LParen) {
-            self.arg_list()?
-        } else {
-            Vec::new()
-        };
+        let mut args = Vec::new();
+        let mut explicit = None;
+        while self.is(&Tok::LParen) {
+            if matches!(self.peek_at(1), Tok::Ident(w) if w == "using") {
+                explicit = self.arg_list()?.pop();
+                break;
+            }
+            if !args.is_empty() {
+                break;
+            }
+            args = self.arg_list()?;
+        }
         if args.len() > 1 {
             return Err(format!(
                 "scalars: `break` takes at most one argument, found {} on line {line}",
@@ -2740,10 +2861,20 @@ impl Parser {
             ));
         }
         let value = args.pop().unwrap_or(Expr::Tuple(Vec::new()));
+        // The value's type tells nested labels apart.
+        let typed = matches!(
+            value,
+            Expr::Int(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Var(_)
+        );
+        let label = explicit.unwrap_or_else(|| Expr::Call {
+            name: BOUNDARY_LABEL.to_string(),
+            args: typed.then(|| value.clone()).into_iter().collect(),
+            line,
+        });
         Ok(Expr::Throw {
             value: Box::new(Expr::New {
                 name: BOUNDARY_BREAK.to_string(),
-                args: vec![Expr::Null, Expr::Tuple(vec![Expr::Int(label), value])],
+                args: vec![Expr::Null, Expr::Tuple(vec![label, value])],
                 line,
             }),
             line,
@@ -2989,7 +3120,7 @@ impl Parser {
                 super_args: Vec::new(),
                 methods,
             });
-            self.implicits.push((name.clone(), ty.clone()));
+            self.add_given(&name, &ty);
             // A `given Ordering[C] with { def compare … }` is `C`'s default
             // ordering from here on; the statement registers the instance.
             if let Some(elem) = ordering_elem(&ty) {
@@ -3015,7 +3146,7 @@ impl Parser {
                 is_value: true,
             });
         }
-        self.implicits.push((name.clone(), ty.clone()));
+        self.add_given(&name, &ty);
         Ok(StmtKind::Local {
             is_val: true,
             is_lazy: false,
@@ -3063,8 +3194,14 @@ impl Parser {
             name, ty: Some(ty), ..
         } = decl
         {
-            self.implicits.push((name.clone(), ty.clone()));
+            self.add_given(name, ty);
         }
+    }
+
+    fn add_given(&mut self, name: &str, ty: &str) {
+        let given = (name.to_string(), ty.to_string());
+        self.implicits.push(given.clone());
+        self.fresh_givens.push(given);
     }
 
     /// The declared parent types of the `object` at the cursor, with their type
@@ -3720,8 +3857,8 @@ impl Parser {
                 // and its result type are consumed so the following `= <init>`
                 // parses (the type is diagnostic-only). Suppressed in a pattern,
                 // where `=>` is the arm separator.
-                Tok::FatArrow if allow_arrow => {
-                    s.push_str("=>");
+                arrow if allow_arrow && arrow.is_arrow() => {
+                    s.push_str(&type_tok_text(&arrow));
                     self.advance();
                 }
                 // A parenthesized type group: the parameter list of a function
@@ -3769,7 +3906,7 @@ impl Parser {
         let mut after_dot = false;
         let flush = |word: &mut String, out: &mut String, after_dot: bool| {
             match self.type_aliases.get(word.as_str()) {
-                Some(full) if !after_dot => out.push_str(full),
+                Some((params, full)) if params.is_empty() && !after_dot => out.push_str(full),
                 _ => out.push_str(word),
             }
             word.clear();
@@ -3784,6 +3921,11 @@ impl Parser {
             out.push(c);
         }
         flush(&mut word, &mut out, after_dot);
+        for (name, (params, full)) in &self.type_aliases {
+            if !params.is_empty() {
+                out = expand_applied_alias(out, name, params, full);
+            }
+        }
         out
     }
 
@@ -3805,22 +3947,20 @@ impl Parser {
     /// abstract one only shadows an alias of the same name. The declaration
     /// itself is no runtime statement.
     fn type_decl(&mut self) -> Result<StmtKind, String> {
-        if matches!(self.peek(), Tok::Ident(w) if w == "opaque") {
+        let opaque = matches!(self.peek(), Tok::Ident(w) if w == "opaque");
+        if opaque {
             self.advance();
         }
         self.advance(); // `type`
         let name = self.ident()?;
-        let parameterized = self.is(&Tok::LBracket);
-        if parameterized {
-            self.skip_bracket_group();
-        }
+        let (params, _) = self.type_param_clause()?;
         self.type_aliases.remove(&name);
         if self.is(&Tok::Assign) {
             self.advance();
             self.skip_seps();
             let ty = self.type_ref()?;
-            if !parameterized {
-                self.type_aliases.insert(name, ty);
+            if params.is_empty() || !opaque {
+                self.type_aliases.insert(name, (params, ty));
             }
         } else {
             // Bounds (`<: B`, `>: B`) carry nothing the runtime uses.
@@ -4506,10 +4646,7 @@ impl Parser {
     /// list. Scans a balanced paren group to find the token after `)`.
     fn at_lambda_start(&self) -> bool {
         match self.peek() {
-            Tok::Ident(_) => matches!(
-                self.toks.get(self.pos + 1).map(|t| &t.kind),
-                Some(Tok::FatArrow)
-            ),
+            Tok::Ident(_) => self.peek_at(1).is_arrow(),
             Tok::LParen => {
                 let mut depth = 0;
                 let mut i = self.pos;
@@ -4519,10 +4656,7 @@ impl Parser {
                         Tok::RParen => {
                             depth -= 1;
                             if depth == 0 {
-                                return matches!(
-                                    self.toks.get(i + 1).map(|t| &t.kind),
-                                    Some(Tok::FatArrow)
-                                );
+                                return self.toks.get(i + 1).is_some_and(|t| t.kind.is_arrow());
                             }
                         }
                         Tok::Eof => return false,
@@ -4540,7 +4674,7 @@ impl Parser {
     /// identifier or a parenthesized (optionally typed) list; `body` is a single
     /// expression or a `{ … }` block.
     fn lambda(&mut self) -> Result<Expr, String> {
-        let params = self.lambda_params()?;
+        let (params, contextual) = self.lambda_params()?;
         let line = self.line();
         let body = if self.is(&Tok::LBrace) {
             self.advance();
@@ -4564,12 +4698,13 @@ impl Parser {
                 self.ascription_tail(e, line)?
             }
         };
-        Ok(typed_lambda(params, body, line))
+        Ok(function_literal(params, contextual, body, line))
     }
 
     /// A function literal's parameter list, through the `=>`: a single bare
-    /// identifier or a parenthesized (optionally typed) list.
-    fn lambda_params(&mut self) -> Result<Vec<(String, Option<String>)>, String> {
+    /// identifier or a parenthesized (optionally typed) list, and whether the
+    /// arrow is a context function's `?=>`.
+    fn lambda_params(&mut self) -> Result<(Vec<LambdaParam>, bool), String> {
         let mut params = Vec::new();
         if self.is(&Tok::LParen) {
             self.advance();
@@ -4594,9 +4729,14 @@ impl Parser {
         } else {
             params.push((self.ident()?, None));
         }
-        self.eat(&Tok::FatArrow)?;
+        let contextual = matches!(self.peek(), Tok::Op(_));
+        if contextual {
+            self.advance();
+        } else {
+            self.eat(&Tok::FatArrow)?;
+        }
         self.skip_seps();
-        Ok(params)
+        Ok((params, contextual))
     }
 
     fn binary(&mut self, min_bp: u8) -> Result<Expr, String> {
@@ -5277,10 +5417,10 @@ impl Parser {
         if self.at_lambda_start() {
             // `{ x => s1; s2 }` — the arrow's body is the rest of the brace group,
             // which may be several statements, so it is read as a block.
-            let params = self.lambda_params()?;
+            let (params, contextual) = self.lambda_params()?;
             let line = self.line();
             let body = Expr::Block(self.block()?);
-            return Ok(typed_lambda(params, body, line));
+            return Ok(function_literal(params, contextual, body, line));
         }
         Ok(Expr::Block(self.block()?))
     }
@@ -5527,7 +5667,7 @@ impl Parser {
                 // in scope). The prefix is consumed only when what follows it
                 // is one of the two shapes below.
                 if let Some(skip) = self.qualified_boundary_prefix() {
-                    let opens = matches!(self.peek_at(skip + 1), Tok::LBrace);
+                    let opens = self.at_boundary_block(skip);
                     let breaks = matches!(self.peek_at(skip + 1), Tok::Dot)
                         && matches!(self.peek_at(skip + 2), Tok::Ident(w) if w == "break");
                     if opens || breaks {
@@ -5543,7 +5683,7 @@ impl Parser {
                     }
                 }
                 if name == "boundary" && self.boundary_imported() {
-                    if matches!(next, Some(Tok::LBrace)) {
+                    if self.at_boundary_block(0) {
                         return self.boundary_block();
                     }
                     if matches!(next, Some(Tok::Dot))
@@ -5556,7 +5696,11 @@ impl Parser {
                 }
                 if name == "break"
                     && !matches!(next, Some(Tok::Dot))
-                    && self.import_names("break", &["boundary", "break"])
+                    && (self.import_names("break", &["boundary", "break"])
+                        || self
+                            .wildcards
+                            .iter()
+                            .any(|w| w.ends_with(&["boundary".to_string()])))
                 {
                     return self.boundary_break();
                 }
@@ -7149,7 +7293,7 @@ fn type_tok_text(t: &Tok) -> String {
         // pattern matched nothing. Parentheses are the only way to write one in
         // a pattern (a bare `|` there is alternation), so this is where every
         // union pattern arrives.
-        Tok::Op(o) if o == "|" || o == "&" => o.clone(),
+        Tok::Op(o) if o == "|" || o == "&" || o == CONTEXT_ARROW => o.clone(),
         Tok::FatArrow => "=>".to_string(),
         _ => String::new(),
     }
@@ -7622,6 +7766,139 @@ enum EnumsEnd {
     Brace,
     Paren,
     Keyword,
+}
+
+/// `ty` with each `name[A, B]` replaced by the alias's right side `full`, its
+/// `params` standing for the arguments.
+fn expand_applied_alias(ty: String, name: &str, params: &[String], full: &str) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$' || c == '.';
+    let open = format!("{name}[");
+    let (mut out, mut rest) = (String::new(), ty.as_str());
+    while let Some(at) = rest.find(&open) {
+        let args = &rest[at + open.len()..];
+        let mut depth = 1usize;
+        let close = args.char_indices().find(|(_, c)| {
+            match c {
+                '[' | '(' => depth += 1,
+                ']' | ')' => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        });
+        let given = close.map(|(end, _)| crate::compiler::split_type_args(&args[..end]));
+        match (close, given) {
+            (Some((end, _)), Some(given))
+                if given.len() == params.len() && !rest[..at].ends_with(word) =>
+            {
+                let subst: Vec<(String, String)> = params
+                    .iter()
+                    .cloned()
+                    .zip(given.into_iter().map(str::to_string))
+                    .collect();
+                out.push_str(&rest[..at]);
+                out.push_str(&crate::compiler::substitute_type(full, &subst));
+                rest = &args[end + 1..];
+            }
+            _ => {
+                out.push_str(&rest[..at + open.len()]);
+                rest = args;
+            }
+        }
+    }
+    out + rest
+}
+
+/// The internal call after the declaration of a block's given, `(name, "T")`,
+/// from which point the given is in scope. A third argument marks one of the
+/// block around a lifted `def`, outside the `def`'s own parameters.
+pub const GIVEN_MARK: &str = " given$mark";
+
+pub fn given_mark(name: String, ty: String, outer: bool) -> Stmt {
+    let mut args = vec![Expr::Var(name), Expr::Str(ty)];
+    args.extend(outer.then_some(Expr::Null));
+    Stmt {
+        line: 0,
+        kind: StmtKind::Expr(Expr::Call {
+            name: GIVEN_MARK.to_string(),
+            args,
+            line: 0,
+        }),
+    }
+}
+
+/// A function literal's parameter: its name and declared type.
+type LambdaParam = (String, Option<String>);
+
+/// The prefix of a context function's parameter in the lambda it lowers to; the
+/// type the parameter is a given of follows it, `$ctx0:Ctx`.
+pub const CONTEXT_PARAM: &str = "$ctx";
+/// The internal call marking a context function LITERAL, `c ?=> e`, whose one
+/// argument is the plain function `c => e`.
+pub const CONTEXT_LITERAL: &str = " context$literal";
+
+/// The parameter types and the result of a context function type
+/// (`(A, B) ?=> C`), or `None` for any other type.
+pub fn context_function(ty: &str) -> Option<(Vec<String>, &str)> {
+    let mut depth = 0usize;
+    let at = ty.char_indices().find_map(|(i, c)| {
+        match c {
+            '[' | '(' => depth += 1,
+            ']' | ')' => depth = depth.saturating_sub(1),
+            '?' | '=' if depth == 0 => return Some(i),
+            _ => {}
+        }
+        None
+    })?;
+    let result = ty[at..].strip_prefix(CONTEXT_ARROW)?;
+    let from = ty[..at].trim();
+    let from = from
+        .strip_prefix('(')
+        .and_then(|f| f.strip_suffix(')'))
+        .unwrap_or(from);
+    let types = crate::compiler::split_type_args(from);
+    Some((types.into_iter().map(str::to_string).collect(), result))
+}
+
+/// The function a value `e` of a context function type stands for: its
+/// parameters are givens of `types` inside `e`.
+pub fn context_closure(types: &[String], e: Expr) -> Expr {
+    let params: Vec<String> = types
+        .iter()
+        .enumerate()
+        .map(|(i, t)| format!("{CONTEXT_PARAM}{i}:{t}"))
+        .collect();
+    let body = match e {
+        // `c ?=> e` names the parameter: it is applied to it.
+        Expr::Call {
+            name,
+            mut args,
+            line,
+        } if name == CONTEXT_LITERAL => Expr::Method {
+            recv: Box::new(args.remove(0)),
+            name: "apply".to_string(),
+            args: params.iter().cloned().map(Expr::Var).collect(),
+            line,
+        },
+        e => e,
+    };
+    Expr::Lambda {
+        params,
+        body: Box::new(body),
+        partial: false,
+    }
+}
+
+/// A function literal, `contextual` when written with `?=>`.
+fn function_literal(params: Vec<LambdaParam>, contextual: bool, body: Expr, line: u32) -> Expr {
+    let f = typed_lambda(params, body, line);
+    if !contextual {
+        return f;
+    }
+    Expr::Call {
+        name: CONTEXT_LITERAL.to_string(),
+        args: vec![f],
+        line,
+    }
 }
 
 /// A function literal from its parameters and body. A parameter declared

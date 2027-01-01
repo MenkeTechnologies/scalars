@@ -108,7 +108,8 @@ struct Bind {
     id: u32,
     kind: Kind,
     ty: Option<String>,
-    /// A `using` parameter, which a body may read without naming it.
+    /// A `using` parameter or a block's given, which a body may read without
+    /// naming it.
     given: bool,
 }
 
@@ -418,7 +419,10 @@ impl Pass {
                     name: cap.field.clone(),
                     ty: cap.ty.clone(),
                     by_ref: cap.kind == Kind::Cell,
-                    given: cap.given,
+                    given: cap.given.then(|| match cap.kind {
+                        Kind::Thunk => format!("{}.apply", cap.field),
+                        _ => cap.field.clone(),
+                    }),
                 });
             }
             prog.classes.push(c);
@@ -991,11 +995,26 @@ impl Pass {
                 }
                 continue;
             }
+            self.note_given(&s);
             self.statement(&mut s)?;
             out.push(s);
         }
         *stmts = out;
         Ok(())
+    }
+
+    /// Flag the binding a [`crate::parser::GIVEN_MARK`] statement names.
+    fn note_given(&mut self, s: &Stmt) {
+        let StmtKind::Expr(Expr::Call { name, args, .. }) = &s.kind else {
+            return;
+        };
+        if let (crate::parser::GIVEN_MARK, [Expr::Var(n), ..], Some(Layer::Block { binds, .. })) =
+            (name.as_str(), args.as_slice(), self.layers.last_mut())
+        {
+            if let Some(b) = binds.get_mut(n) {
+                b.given = true;
+            }
+        }
     }
 
     fn statement(&mut self, s: &mut Stmt) -> Result<(), String> {
@@ -1089,11 +1108,16 @@ impl Pass {
         Ok(())
     }
 
-    /// Whether `name(…)` constructs a capturing case class through the
-    /// `apply` Scala synthesizes for it.
+    /// Whether `name` is a capturing case class, which is a function value
+    /// through the `apply` Scala synthesizes for it.
     fn capturing_case(&self, name: &str) -> bool {
+        self.class_shapes.get(name).is_some_and(|s| s.is_case) && self.capturing_creator(name)
+    }
+
+    /// Whether `name(…)` constructs a capturing class: a case class's `apply`,
+    /// or Scala 3's creator application.
+    fn capturing_creator(&self, name: &str) -> bool {
         self.caps.get(name).is_some_and(|c| !c.is_empty())
-            && self.class_shapes.get(name).is_some_and(|s| s.is_case)
             && !self
                 .object_shapes
                 .get(name)
@@ -1139,7 +1163,7 @@ impl Pass {
                 self.exprs(args)?;
                 match self.lookup(name) {
                     Hit::Leave => {
-                        if self.capturing_case(name) {
+                        if self.capturing_creator(name) {
                             let (name, line) = (name.clone(), *line);
                             let mut args = std::mem::take(args);
                             self.construct(&name, &mut args)?;
