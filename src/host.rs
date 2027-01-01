@@ -1495,21 +1495,20 @@ fn b_throwable_state(vm: &mut VM, argc: u8) -> Value {
 /// `NONFATAL` builtin — see [`NONFATAL`].
 fn b_nonfatal(vm: &mut VM, _argc: u8) -> Value {
     let v = vm.pop();
-    if !is_throwable_value(&v) {
-        return Value::bool(false);
-    }
-    let fatal = thrown_class(&v).is_some_and(|c| {
-        [
-            "VirtualMachineError",
-            "ThreadDeath",
-            "InterruptedException",
-            "LinkageError",
-            "ControlThrowable",
-        ]
-        .iter()
-        .any(|f| throwable_conforms(&c, f))
-    });
-    Value::bool(!fatal)
+    Value::bool(is_non_fatal(&v))
+}
+
+/// Whether `scala.util.control.NonFatal` matches `v`.
+fn is_non_fatal(v: &Value) -> bool {
+    const FATAL: &[&str] = &[
+        "VirtualMachineError",
+        "ThreadDeath",
+        "InterruptedException",
+        "LinkageError",
+        "ControlThrowable",
+    ];
+    is_throwable_value(v)
+        && !thrown_class(v).is_some_and(|c| FATAL.iter().any(|f| throwable_conforms(&c, f)))
 }
 
 thread_local! {
@@ -4783,6 +4782,15 @@ fn b_make_arraybuffer(vm: &mut VM, argc: u8) -> Value {
     new_seq(SeqKind::ArrayBuffer, pop_n(vm, argc))
 }
 
+/// The representation of the tree collection `ctor` names.
+fn tree_rep(ctor: &str) -> HashRep {
+    if ctor.starts_with("mutable.") {
+        HashRep::MutSorted
+    } else {
+        HashRep::Sorted
+    }
+}
+
 /// `FROM_SEQ` builtin — pop the constructor name and the source collection, and
 /// build that constructor's collection from the source's elements.
 fn b_from_seq(vm: &mut VM, _argc: u8) -> Value {
@@ -4863,7 +4871,14 @@ fn b_from_seq(vm: &mut VM, _argc: u8) -> Value {
         "StringBuilder" => new_seq(SeqKind::StrBuf, items.iter().flat_map(str_chars).collect()),
         "Set" => new_set(HashRep::Small, items),
         "LinkedHashSet" => new_set(HashRep::Linked, items),
-        "TreeSet" => new_set(HashRep::Sorted, items),
+        "TreeSet" | "mutable.TreeSet" => {
+            if let Err(e) = sorted_keys_modelled(&items) {
+                return fault(vm, e);
+            }
+            new_set(tree_rep(&ctor), items)
+        }
+        "mutable.BitSet" if items.iter().any(|v| v.to_int() < 0) => fault(vm, bitset_negative()),
+        "mutable.BitSet" => new_set(HashRep::BitSet, items),
         "mutable.Set" => mut_set_from(mut_initial_len(items.len()), items),
         "Map" => match pairs(vm) {
             Some(e) => new_map(HashRep::Small, e),
@@ -4873,8 +4888,18 @@ fn b_from_seq(vm: &mut VM, _argc: u8) -> Value {
             Some(e) => new_map(HashRep::Linked, e),
             None => Value::Undef,
         },
-        "TreeMap" => match pairs(vm) {
-            Some(e) => new_map(HashRep::Sorted, e),
+        "TreeMap" | "mutable.TreeMap" => match pairs(vm) {
+            Some(e) => {
+                let keys: Vec<Value> = e.iter().map(|(k, _)| k.clone()).collect();
+                if let Err(e) = sorted_keys_modelled(&keys) {
+                    return fault(vm, e);
+                }
+                new_map(tree_rep(&ctor), e)
+            }
+            None => Value::Undef,
+        },
+        "ListMap" => match pairs(vm) {
+            Some(e) => new_map(HashRep::ListMap, e),
             None => Value::Undef,
         },
         "mutable.Map" => match pairs(vm) {
@@ -9721,7 +9746,9 @@ fn method_call_inner(vm: &mut VM, recv: Value, name: String, mut args: Vec<Value
     // A by-name argument runs only when the method needs it: the default of
     // a `getOrElse` whose receiver has a value is never evaluated. Every other
     // method receives it evaluated, as a by-value argument.
-    if args.iter().any(|a| as_by_name(a).is_some()) {
+    // `Failure.orElse` evaluates it itself, to catch what it throws.
+    let catches = name == "orElse" && matches!(as_try(&recv), Some(Err(_)));
+    if !catches && args.iter().any(|a| as_by_name(a).is_some()) {
         if let Some(v) = by_name_short_circuit(&recv, &name, &args) {
             return v;
         }
@@ -15947,6 +15974,12 @@ fn either_method(
             Err(e) => Err(e),
         },
         ("filterOrElse", 2, Err(_)) => Ok(recv.clone()),
+        ("merge", 0, Ok(v) | Err(v)) => Ok(v.clone()),
+        // A nested `Either` on the joined side replaces the outer one.
+        ("flatten" | "joinRight", 0, Ok(v)) | ("joinLeft", 0, Err(v)) => Ok(v.clone()),
+        ("flatten" | "joinRight", 0, Err(_)) | ("joinLeft", 0, Ok(_)) => Ok(recv.clone()),
+        ("toTry", 0, Ok(v)) => Ok(make_try_success(v.clone())),
+        ("toTry", 0, Err(e)) => Ok(make_try_failure(e.clone())),
         // `e.left` — the LEFT-biased view of the same `Either`, which is how a
         // right-biased `Either` still reaches its `Left`. It is a `case class`
         // in Scala (`Either.LeftProjection`), so it is one here: the record
@@ -16045,6 +16078,39 @@ fn as_try(v: &Value) -> Option<Result<Value, Value>> {
     .flatten()
 }
 
+/// Run `f` as the body of a `try { … } catch { case NonFatal(e) => … }`: its
+/// value, or the throwable it raised. The outer `Err` is an error of this
+/// frontend's own, which no Scala handler may swallow.
+fn catching(
+    vm: &mut VM,
+    f: impl FnOnce(&mut VM) -> Result<Value, String>,
+) -> Result<Result<Value, Value>, String> {
+    TRY_DEPTH.with(|d| d.set(d.get() + 1));
+    let r = f(vm);
+    TRY_DEPTH.with(|d| d.set(d.get() - 1));
+    let r = match r {
+        Ok(v) => v,
+        Err(msg) => {
+            let bare = msg.strip_prefix("scalars: ").unwrap_or(&msg);
+            return throwable_from_message(bare).map(Err).ok_or(msg);
+        }
+    };
+    let parked = PENDING.with(|p| p.borrow().clone());
+    match parked {
+        Some(exc) if is_non_fatal(&exc) => {
+            PENDING.with(|p| *p.borrow_mut() = None);
+            Ok(Err(exc))
+        }
+        // A fatal one, or a non-local return, travels on.
+        _ => Ok(Ok(r)),
+    }
+}
+
+/// `f`'s `Try`, or the `Failure` of what it raised.
+fn try_of(vm: &mut VM, f: impl FnOnce(&mut VM) -> Result<Value, String>) -> Result<Value, String> {
+    Ok(catching(vm, f)?.unwrap_or_else(make_try_failure))
+}
+
 /// `scala.util.Try`'s method surface. Returns `None` when `name` is not a `Try`
 /// method, so the caller falls through to the record dispatcher (which still
 /// answers `Success(x).value`, `Failure(e).exception`, `hashCode`, `equals`, …).
@@ -16060,91 +16126,91 @@ fn try_method(
     name: &str,
     args: &[Value],
 ) -> Option<Result<Value, String>> {
-    // Re-raise a `Failure`'s exception as this frontend's own fault text, which
-    // is how `get` reports. `scala_str` already renders a throwable as
-    // `<fqcn>: <message>`, which is exactly the shape a fault carries.
-    let throw = |e: &Value| Err(format!("scalars: {}", scala_str(e)));
     Some(match (name, args.len(), &outcome) {
         ("isSuccess", 0, _) => Ok(Value::bool(outcome.is_ok())),
         ("isFailure", 0, _) => Ok(Value::bool(outcome.is_err())),
         // `get` on a `Failure` RETHROWS the exception it holds.
         ("get", 0, Ok(v)) => Ok(v.clone()),
-        ("get", 0, Err(e)) => throw(e),
+        ("get", 0, Err(e)) => Ok(raise(vm, e.clone())),
         ("getOrElse", 1, Ok(v)) => Ok(v.clone()),
         ("getOrElse", 1, Err(_)) => Ok(args[0].clone()),
         ("orElse", 1, Ok(_)) => Ok(recv.clone()),
-        ("orElse", 1, Err(_)) => Ok(args[0].clone()),
+        ("orElse", 1, Err(_)) => match as_by_name(&args[0]) {
+            Some(thunk) => try_of(vm, |vm| invoke_closure(vm, &thunk, &[])),
+            None => Ok(args[0].clone()),
+        },
         ("toOption", 0, _) => Ok(opt(outcome.ok())),
         ("toEither", 0, Ok(v)) => Ok(make_either(true, v.clone())),
         ("toEither", 0, Err(e)) => Ok(make_either(false, e.clone())),
         ("toSeq" | "toList", 0, _) => Ok(new_list(outcome.ok().into_iter().collect())),
         // `map`/`flatMap`/`filter`/`foreach` are all no-ops on a `Failure`,
         // which is what makes a chain short-circuit at the first throw.
-        ("map", 1, Ok(v)) => match invoke_closure(vm, &args[0], std::slice::from_ref(v)) {
-            Ok(r) => Ok(make_try_success(r)),
-            Err(e) => Err(e),
-        },
-        ("flatMap", 1, Ok(v)) => invoke_closure(vm, &args[0], std::slice::from_ref(v)),
+        ("map", 1, Ok(v)) => try_of(vm, |vm| {
+            invoke_closure(vm, &args[0], std::slice::from_ref(v)).map(make_try_success)
+        }),
+        ("flatMap", 1, Ok(v)) | ("transform", 2, Ok(v)) => try_of(vm, |vm| {
+            invoke_closure(vm, &args[0], std::slice::from_ref(v))
+        }),
         ("foreach", 1, Ok(v)) => {
             invoke_closure(vm, &args[0], std::slice::from_ref(v)).map(|_| unit_value())
         }
         ("foreach", 1, Err(_)) => Ok(unit_value()),
         // A `Success` whose value fails the predicate becomes a `Failure`, with
         // the message `Try.filter` builds.
-        ("filter" | "withFilter", 1, Ok(v)) => {
-            match invoke_closure(vm, &args[0], std::slice::from_ref(v)) {
-                Ok(hit) if truthy(&hit) => Ok(recv.clone()),
-                Ok(_) => Ok(make_try_failure(new_throwable(
+        ("filter" | "withFilter", 1, Ok(v)) => try_of(vm, |vm| {
+            let hit = invoke_closure(vm, &args[0], std::slice::from_ref(v))?;
+            Ok(if truthy(&hit) {
+                recv.clone()
+            } else {
+                make_try_failure(new_throwable(
                     "java.util.NoSuchElementException",
                     Some(&format!("Predicate does not hold for {}", scala_str(v))),
-                ))),
-                Err(e) => Err(e),
-            }
-        }
+                ))
+            })
+        }),
         // `collect` is `filter` and `map` through one partial function: where it
         // is not defined, the same `Failure` `filter` builds.
-        ("collect", 1, Ok(v)) => match is_defined_at(vm, &args[0], v) {
-            Ok(true) => invoke_closure(vm, &args[0], std::slice::from_ref(v)).map(make_try_success),
-            Ok(false) => Ok(make_try_failure(new_throwable(
+        ("collect", 1, Ok(v)) => try_of(vm, |vm| {
+            if is_defined_at(vm, &args[0], v)? {
+                return invoke_closure(vm, &args[0], std::slice::from_ref(v)).map(make_try_success);
+            }
+            Ok(make_try_failure(new_throwable(
                 "java.util.NoSuchElementException",
                 Some(&format!("Predicate does not hold for {}", scala_str(v))),
-            ))),
-            Err(e) => Err(e),
-        },
+            )))
+        }),
         ("map" | "flatMap" | "filter" | "withFilter" | "collect", 1, Err(_)) => Ok(recv.clone()),
         // `recover` takes a PartialFunction and only applies where it is
         // defined, so an arm-less exception stays a `Failure`.
-        ("recover", 1, Err(e)) => match is_defined_at(vm, &args[0], e) {
-            Ok(true) => match invoke_closure(vm, &args[0], std::slice::from_ref(e)) {
-                Ok(r) => Ok(make_try_success(r)),
-                Err(err) => Err(err),
-            },
-            Ok(false) => Ok(recv.clone()),
-            Err(err) => Err(err),
-        },
-        ("recoverWith", 1, Err(e)) => match is_defined_at(vm, &args[0], e) {
-            Ok(true) => invoke_closure(vm, &args[0], std::slice::from_ref(e)),
-            Ok(false) => Ok(recv.clone()),
-            Err(err) => Err(err),
-        },
+        ("recover" | "recoverWith", 1, Err(e)) => try_of(vm, |vm| {
+            if !is_defined_at(vm, &args[0], e)? {
+                return Ok(recv.clone());
+            }
+            let r = invoke_closure(vm, &args[0], std::slice::from_ref(e))?;
+            Ok(if name == "recover" {
+                make_try_success(r)
+            } else {
+                r
+            })
+        }),
         ("recover" | "recoverWith", 1, Ok(_)) => Ok(recv.clone()),
         // `fold` collapses both cases to one value, and it is the ONE `Try`
         // combinator that has to be given both functions at once: the handler
         // comes FIRST (`fold(fa: Throwable => U, fb: T => U)`), matching
         // `Either.fold`'s left-then-right order.
-        //
-        // Scala's `Success` case re-catches a throw from `fb` and hands it to
-        // `fa`. That is not modelled, for the same reason `map` above does not:
-        // a closure that faults reports a fault string, and there is no
-        // throwable value left to pass on. A `fold` whose `fb` throws is
-        // therefore this frontend's fault rather than `fa`'s answer — the same
-        // corner `map` already has, and narrower than the refusal it replaces,
-        // which was every `fold`.
-        ("fold", 2, Ok(v)) => invoke_closure(vm, &args[1], std::slice::from_ref(v)),
+        // A throw from `fb` is caught and handed to `fa`.
+        ("fold", 2, Ok(v)) => {
+            let fb = |vm: &mut VM| invoke_closure(vm, &args[1], std::slice::from_ref(v));
+            match catching(vm, fb) {
+                Ok(Ok(r)) => Ok(r),
+                Ok(Err(e)) => invoke_closure(vm, &args[0], &[e]),
+                Err(e) => Err(e),
+            }
+        }
         ("fold", 2, Err(e)) => invoke_closure(vm, &args[0], std::slice::from_ref(e)),
-        // `transform(s, f)` is `fold` whose two functions each answer a `Try`.
-        ("transform", 2, Ok(v)) => invoke_closure(vm, &args[0], std::slice::from_ref(v)),
-        ("transform", 2, Err(e)) => invoke_closure(vm, &args[1], std::slice::from_ref(e)),
+        ("transform", 2, Err(e)) => try_of(vm, |vm| {
+            invoke_closure(vm, &args[1], std::slice::from_ref(e))
+        }),
         // `failed` INVERTS the two cases: a `Failure`'s exception becomes a
         // `Success`, and a `Success` becomes a `Failure` saying so.
         ("failed", 0, Err(e)) => Ok(make_try_success(e.clone())),
@@ -16223,6 +16289,13 @@ fn option_method(
             Some(v) => some(call!(&args[0], &v)),
             None => Ok(make_none()),
         },
+        ("unzip", 0) => {
+            let pair = inner.as_ref().and_then(as_seq_or_tuple);
+            Ok(match pair.as_deref() {
+                Some([a, b]) => new_pair(make_some(a.clone()), make_some(b.clone())),
+                _ => new_pair(make_none(), make_none()),
+            })
+        }
         ("flatMap", 1) => match inner {
             Some(v) => Ok(call!(&args[0], &v)),
             None => Ok(make_none()),
@@ -19445,6 +19518,8 @@ fn b_lazylist_new(vm: &mut VM, argc: u8) -> Value {
 /// The `LazyList` a factory `tag` names, built from its arguments.
 fn build_lazylist(tag: &str, args: Vec<Value>) -> Value {
     match tag {
+        // `LazyList.from(xs)` — a collection's elements, none computed yet.
+        "from" if args.first().is_some_and(is_heap_collection) => lazy_operand(&args[0]),
         // `LazyList.from(n[, step])` — the integers upward (or by `step`).
         "from" => new_lazy(
             Vec::new(),
@@ -23193,6 +23268,9 @@ const EITHER_MEMBERS: &[&str] = &[
     "flatten",
     "map",
     "filterOrElse",
+    "merge",
+    "joinLeft",
+    "joinRight",
     "toSeq",
     "toOption",
     "toTry",

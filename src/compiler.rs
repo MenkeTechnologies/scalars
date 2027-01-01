@@ -6030,7 +6030,7 @@ impl Compiler {
         // SUPPLIED (see `Compiler::implicit_args`), so a call that stops in
         // front of one is complete rather than partially applied. Without this
         // `def f(x: Int)(implicit m: Int)` called `f(1)` answered a function.
-        if sig[args.len()].implicit_clause {
+        if sig[args.len()].implicit_clause || aligned_args(&sig[..visible], args).is_some() {
             return None;
         }
         // Exactly the NEXT clause, not every remaining parameter: `def add3(a:
@@ -6672,6 +6672,13 @@ impl Compiler {
         let (params, sig, captured) = self.func_sig.get(name)?;
         let visible = params.len().checked_sub(*captured)?;
         let first = sig[..visible].iter().position(|p| p.implicit_clause)?;
+        if let Some(aligned) = aligned_args(&sig[..visible], args) {
+            return self.fill_instances(
+                &sig[..visible],
+                &aligned,
+                &self.infer_type_args(name, &aligned),
+            );
+        }
         // The explicit clause may be written SHORT when its trailing parameters
         // carry defaults: `def use(x: Int = 1)(using c: Cf)` called `use()`
         // passes no argument at all. Each omitted position is spliced with its
@@ -6698,18 +6705,39 @@ impl Compiler {
         }
         let subst = self.infer_type_args(name, args);
         for p in &sig[first..visible] {
-            let ty = substitute_type(p.ty.as_deref()?, &subst);
-            // A clause this frontend cannot resolve is left for the ordinary
-            // arity path to report, so an unresolved implicit never becomes a
-            // guess. An AMBIGUOUS one is different and is raised by the caller.
-            let found = self
-                .resolve_implicit(&ty, 0)
-                .ok()
-                .or_else(|| library_instance(&ty))
-                .or_else(|| self.sole_instance(&ty));
-            out.push(found?);
+            out.push(self.instance_for(&substitute_type(p.ty.as_deref()?, &subst))?);
         }
         Some(out)
+    }
+
+    /// `aligned` with each implicit position taken by its instance.
+    fn fill_instances(
+        &self,
+        sig: &[ParamSig],
+        aligned: &[Expr],
+        subst: &[(String, String)],
+    ) -> Option<Vec<Expr>> {
+        sig.iter()
+            .zip(aligned)
+            .map(|(p, a)| {
+                if p.implicit_clause {
+                    self.instance_for(&substitute_type(p.ty.as_deref()?, subst))
+                } else {
+                    Some(a.clone())
+                }
+            })
+            .collect()
+    }
+
+    /// The instance a `using` parameter of type `ty` is filled with. One this
+    /// frontend cannot resolve is left for the ordinary arity path to report, so
+    /// an unresolved implicit never becomes a guess. An AMBIGUOUS one is
+    /// different and is raised by the caller.
+    fn instance_for(&self, ty: &str) -> Option<Expr> {
+        self.resolve_implicit(ty, 0)
+            .ok()
+            .or_else(|| library_instance(ty))
+            .or_else(|| self.sole_instance(ty))
     }
 
     /// The signature key of the `def` that `call` — a call or bare name written
@@ -6786,6 +6814,11 @@ impl Compiler {
         };
         let (params, sig, captured) = self.func_sig.get(&key)?;
         let first = sig.iter().position(|p| p.implicit_clause)?;
+        if let Some(aligned) = aligned_args(&sig[..params.len() - captured], args) {
+            let subst = self.written_type_args(&key, targs)?;
+            *args = self.fill_instances(sig, &aligned, &subst)?;
+            return Some(call);
+        }
         if args.len() != first {
             return None;
         }
@@ -8166,7 +8199,11 @@ impl Compiler {
         // Each desugars to the equivalent combinator expression and is compiled
         // as if it had been written that way.
         if let Expr::Var(owner) = recv {
-            if let Some(desugared) = companion_factory(owner, name, args, line) {
+            let user_defined = self.objects.contains_key(owner);
+            if let Some(desugared) = (!user_defined)
+                .then(|| companion_factory(owner, name, args, line))
+                .flatten()
+            {
                 return self.expr(&desugared);
             }
         }
@@ -8525,6 +8562,11 @@ impl Compiler {
         // is one range value rather than a chain of collections.
         // `xs.to(Vector)` — a conversion named by the target's companion, the
         // same one `xs.toVector` makes; not a range.
+        if let ("to", [factory]) = (name, args) {
+            if is_collection_companion(factory) {
+                return self.method(factory, "from", std::slice::from_ref(recv), line);
+            }
+        }
         if let ("to", [Expr::Var(target)]) = (name, args) {
             if !self.classes.contains_key(target) && !self.objects.contains_key(target) {
                 if let Some(conv) = factory_conversion(target) {
@@ -12033,9 +12075,17 @@ fn body_has_ffi(body: &[Stmt]) -> bool {
 }
 
 /// True if a statement list contains a `try` anywhere (including inside nested
-/// expressions), which is what arms the per-statement unwind checks.
+/// expressions), or builds a `scala.util.Try`, whose combinators catch what
+/// their function throws. This is what arms the per-statement unwind checks.
 fn body_has_try(stmts: &[Stmt]) -> bool {
-    body_any(stmts, &|e| matches!(e, Expr::Try { .. }))
+    body_any(stmts, &|e| match e {
+        Expr::Try { .. } => true,
+        Expr::Call { name, .. } | Expr::New { name, .. } => {
+            matches!(name.as_str(), "Success" | "Failure")
+        }
+        Expr::Method { name, .. } => name == "toTry",
+        _ => false,
+    })
 }
 
 /// True if a statement list builds a collection under an explicit ordering.
@@ -12252,6 +12302,64 @@ const ORDERING_MEMBERS: &[&str] = &[
     "Tuple5",
 ];
 
+/// Whether `e` names a collection companion whose `from` builds what
+/// `xs.to(companion)` answers, other than those [`factory_conversion`] covers.
+fn is_collection_companion(e: &Expr) -> bool {
+    match e {
+        Expr::Var(n) => matches!(
+            n.as_str(),
+            "SortedSet"
+                | "TreeSet"
+                | "SortedMap"
+                | "TreeMap"
+                | "Map"
+                | "ListMap"
+                | "Stack"
+                | "Queue"
+                | crate::parser::IMMUTABLE_QUEUE
+                | "LazyList"
+                | "ArraySeq"
+                | "ListBuffer"
+                | "ArrayBuffer"
+                | "ArrayDeque"
+        ),
+        Expr::Method {
+            recv, name, args, ..
+        } => {
+            args.is_empty()
+                && name.starts_with(char::is_uppercase)
+                && (is_package_path(recv, &["mutable"])
+                    || is_package_path(recv, &["immutable"])
+                    || is_package_path(recv, &["collection", "mutable"])
+                    || is_package_path(recv, &["collection", "immutable"])
+                    || is_package_path(recv, &["scala", "collection", "mutable"])
+                    || is_package_path(recv, &["scala", "collection", "immutable"]))
+        }
+        _ => false,
+    }
+}
+
+/// `args` in parameter order for a callee whose explicit clause FOLLOWS an
+/// implicit one (`def f(using c: Cf)(x: Int)`) when they fill exactly the
+/// explicit parameters; each implicit position holds a placeholder.
+fn aligned_args(sig: &[ParamSig], args: &[Expr]) -> Option<Vec<Expr>> {
+    let first = sig.iter().position(|p| p.implicit_clause)?;
+    let explicit = sig.iter().filter(|p| !p.implicit_clause).count();
+    if explicit == first || args.len() != explicit {
+        return None;
+    }
+    let mut written = args.iter();
+    sig.iter()
+        .map(|p| {
+            if p.implicit_clause {
+                Some(Expr::Null)
+            } else {
+                written.next().cloned()
+            }
+        })
+        .collect()
+}
+
 /// The conversion that rebuilds a generic sequence as the collection named by
 /// `owner` — how a companion factory's result gets the companion's own kind.
 /// `None` for a companion that is not an `IterableFactory` over plain elements
@@ -12368,6 +12476,32 @@ fn companion_factory(owner: &str, name: &str, args: &[Expr], line: u32) -> Optio
         };
         let none = list(crate::parser::SPREAD, vec![list("List", Vec::new())]);
         return of.then(|| list(&format!("{owner}.newBuilder"), vec![none]));
+    }
+    // `Map.from(ps)(k)` arrives as one call of two arguments; the second
+    // applies what the factory built.
+    if let ("from", [xs, rest @ ..]) = (name, args) {
+        if !rest.is_empty() {
+            let built = companion_factory(owner, name, std::slice::from_ref(xs), line)?;
+            return Some(m(built, "apply", rest.to_vec()));
+        }
+    }
+    // `Map.from(ps)`, `SortedSet.from(xs)`: the factory over a spread source.
+    if let ("from", [xs]) = (name, args) {
+        let ctor = crate::parser::sorted_ctor(owner).or(match owner {
+            "Map" | "ArraySeq" | crate::parser::IMMUTABLE_QUEUE => Some(owner),
+            _ => None,
+        });
+        if let Some(ctor) = ctor {
+            return Some(Expr::Collection {
+                targs: Vec::new(),
+                ctor: ctor.to_string(),
+                elems: vec![Expr::Collection {
+                    targs: Vec::new(),
+                    ctor: crate::parser::SPREAD.to_string(),
+                    elems: vec![xs.clone()],
+                }],
+            });
+        }
     }
     let conv = factory_conversion(owner)?;
     let rebuild = |e: Expr| m(e, conv, Vec::new());

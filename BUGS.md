@@ -1267,6 +1267,19 @@ reported as parse/compile errors, never silently mis-run.
   JDK functional interfaces (`Runnable.run`, `Comparator.compare`,
   `Supplier.get`, `Predicate.test`, `Consumer.accept`, `applyAsInt` and kin)
   work the same way.
+- **A `Try` combinator catches what its function throws.** `map`, `flatMap`,
+  `filter`, `collect`, `recover`, `recoverWith`, `transform`, `orElse` and
+  `fold` run their function as the body of a `NonFatal` handler, so
+  `Success(4).map(_ / 0)` is `Failure(java.lang.ArithmeticException: / by
+  zero)`; a fatal throwable and a non-local `return` travel on. `foreach`,
+  `get` and `getOrElse` let a throw through, as in Scala, and `get` rethrows the
+  held exception itself, so a handler sees its own class and fields.
+- **`xs.to(C)` and `C.from(xs)` build any modelled collection** — the sorted and
+  insertion-ordered maps and sets, `Map`, `ArraySeq`, the immutable `Queue`,
+  `LazyList` (nothing computed until asked) and the mutable ones, `C` bare or
+  under its package.
+- **A `using` clause may come before an explicit one** (`def f(using c: Cfg)(x:
+  Int)`, called `f(5)` or `f(using Cfg(1))(5)`).
 
 ## Not implemented (parse errors / unresolved today)
 
