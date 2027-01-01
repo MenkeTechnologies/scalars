@@ -14,6 +14,7 @@ pub mod compiler;
 pub mod corpus;
 pub mod dap;
 pub mod embed;
+mod export;
 pub mod fdlibm;
 pub mod host;
 pub mod jlocale;

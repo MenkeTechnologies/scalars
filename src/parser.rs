@@ -11,6 +11,7 @@
 //! explicit `;` (see the lexer).
 
 use crate::ast::*;
+use crate::export::{Export, Selector};
 use crate::lexer::{Tok, Token, CONTEXT_ARROW};
 use std::collections::{HashMap, HashSet};
 
@@ -110,6 +111,8 @@ struct Parser {
     objects: Vec<ObjectDecl>,
     /// What each `import`'s named selectors bind — see [`Program::imports`].
     imports: HashMap<String, Vec<String>>,
+    /// The `export` clauses of class and object bodies.
+    exports: Vec<Export>,
     /// How many `scala.util.boundary` blocks were read, which numbers their labels.
     boundary_seq: usize,
     /// The package paths a WILDCARD `import` opened — see
@@ -197,6 +200,7 @@ impl Parser {
             classes: Vec::new(),
             objects: Vec::new(),
             imports: HashMap::new(),
+            exports: Vec::new(),
             boundary_seq: 0,
             wildcards: Vec::new(),
             implicits: Vec::new(),
@@ -736,6 +740,11 @@ impl Parser {
         };
         // The synthetic object's `val`s initialize before the entry point runs.
         top_stmts.extend(body);
+        crate::export::expand(
+            std::mem::take(&mut self.exports),
+            &mut self.classes,
+            &mut self.objects,
+        )?;
         Ok(Program {
             object_name,
             entry_is_object,
@@ -933,6 +942,11 @@ impl Parser {
                 self.skip_seps();
                 continue;
             }
+            if self.at_export() {
+                self.export_clause(&name, true)?;
+                self.skip_seps();
+                continue;
+            }
             // `type T = …` / `opaque type T = …` — the alias is recorded so the
             // object's members (an `extension (m: T)` above all) and an
             // `import O._` user read `T` as what it stands for.
@@ -1001,6 +1015,7 @@ impl Parser {
             // object's static initializer does. They were dropped, so every
             // read of one answered `null`.
             self.funcs.extend(defs);
+            self.import_exports(&name);
             body.extend(main);
             Ok(TopObject::Entry(name, body))
         } else {
@@ -1311,6 +1326,8 @@ impl Parser {
                     self.auxiliary_ctor(name, aux, &mut methods, line)?;
                 } else if self.is(&Tok::Def) {
                     methods.push(self.parse_def()?);
+                } else if self.at_export() {
+                    self.export_clause(name, false)?;
                 } else if self.at_extension() {
                     methods.extend(self.member_extension(name, tparams)?);
                 } else if self.at_enum_start() {
@@ -1863,15 +1880,21 @@ impl Parser {
         let mut lazy = false;
         self.skip_annotations();
         while matches!(self.peek(), Tok::Ident(w)
-            if w == "override"
-                || w == "private"
-                || w == "protected"
-                || w == "final"
-                || w == "abstract"
-                || w == "sealed"
-                || w == "open"
-                || w == "implicit"
-                || w == "lazy")
+        if w == "override"
+            || w == "private"
+            || w == "protected"
+            || w == "final"
+            || w == "abstract"
+            || w == "sealed"
+            || w == "open"
+            || w == "implicit"
+            || w == "lazy"
+            // Soft modifiers, ordinary names anywhere else.
+            || (matches!(w.as_str(), "infix" | "inline" | "transparent")
+                && matches!(
+                    self.peek_at(1),
+                    Tok::Def | Tok::Val | Tok::Case | Tok::Object | Tok::Ident(_)
+                )))
         {
             lazy |= matches!(self.peek(), Tok::Ident(w) if w == "lazy");
             let access = matches!(self.peek(), Tok::Ident(w) if w == "private" || w == "protected");
@@ -2612,7 +2635,9 @@ impl Parser {
     /// stops the clause, which is what makes a block-local
     /// `import scala.util.{Try, Success}` end at the right token.
     fn skip_import_clause(&mut self) {
-        let importing = matches!(self.peek(), Tok::Ident(w) if w == "import");
+        // An `export` outside a class or object body forwards to members that
+        // are in this same file, which an import of them reaches as well.
+        let importing = matches!(self.peek(), Tok::Ident(w) if w == "import" || w == "export");
         self.advance(); // package/import/export
         let mut start = self.pos;
         let mut depth = 0u32;
@@ -2879,6 +2904,96 @@ impl Parser {
             }),
             line,
         })
+    }
+
+    /// Whether the cursor is on an `export` clause.
+    fn at_export(&self) -> bool {
+        matches!(self.peek(), Tok::Ident(w) if w == "export")
+    }
+
+    /// An `export` clause in the body of `owner` (see [`crate::export`]).
+    fn export_clause(&mut self, owner: &str, in_object: bool) -> Result<(), String> {
+        let line = self.line();
+        self.advance();
+        loop {
+            let mut path = vec![self.ident()?];
+            let mut selectors = Vec::new();
+            while self.is(&Tok::Dot) {
+                self.advance();
+                match self.peek() {
+                    Tok::Star => {
+                        self.advance();
+                        selectors.push(Selector::Wildcard);
+                    }
+                    Tok::LBrace => {
+                        self.advance();
+                        while !self.is(&Tok::RBrace) {
+                            self.skip_seps();
+                            selectors.push(if self.is(&Tok::Star) {
+                                self.advance();
+                                Selector::Wildcard
+                            } else {
+                                let name = self.ident()?;
+                                self.export_selector(name)?
+                            });
+                            self.skip_seps();
+                            if self.is(&Tok::Comma) {
+                                self.advance();
+                            }
+                        }
+                        self.advance();
+                    }
+                    _ => path.push(self.ident()?),
+                }
+            }
+            if selectors.is_empty() {
+                let name = path.pop().unwrap_or_default();
+                selectors.push(self.export_selector(name)?);
+            }
+            self.exports.push(Export {
+                owner: owner.to_string(),
+                in_object,
+                path,
+                selectors,
+                line,
+            });
+            if !self.is(&Tok::Comma) {
+                return Ok(());
+            }
+            self.advance();
+        }
+    }
+
+    /// Read the clauses of the entry object as imports: its members are the
+    /// unit's own names, so there is no instance to forward from.
+    fn import_exports(&mut self, entry: &str) {
+        let (own, rest) = std::mem::take(&mut self.exports)
+            .into_iter()
+            .partition(|e| e.in_object && e.owner == entry);
+        self.exports = rest;
+        let own: Vec<Export> = own;
+        for export in own {
+            for selector in export.selectors {
+                let mut path = export.path.clone();
+                match selector {
+                    Selector::Wildcard => self.wildcards.push(path),
+                    Selector::Named(_, alias) if alias == "_" => {}
+                    Selector::Named(name, alias) => {
+                        path.push(name);
+                        self.imports.insert(alias, path);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The selector of the member `name`, with its `as alias` when written.
+    fn export_selector(&mut self, name: String) -> Result<Selector, String> {
+        if !matches!(self.peek(), Tok::Ident(w) if w == "as") {
+            return Ok(Selector::Named(name.clone(), name));
+        }
+        self.advance();
+        Ok(Selector::Named(name, self.ident()?))
     }
 
     fn record_import(&mut self, start: usize, end: usize) {
@@ -3763,7 +3878,7 @@ impl Parser {
     /// reads a lone identifier in a `val` as a binder (`val Pat = "…".r`).
     fn starts_pattern_decl(&self) -> bool {
         match self.peek() {
-            Tok::LParen => true,
+            Tok::LParen | Tok::InterpStr { .. } => true,
             Tok::Ident(n) => {
                 let binder = matches!(self.peek_at(1), Tok::Assign | Tok::Colon | Tok::Comma);
                 (n.chars().next().is_some_and(char::is_uppercase) && !binder)
@@ -3804,6 +3919,10 @@ impl Parser {
         stop_union: bool,
     ) -> Result<String, String> {
         let mut s = String::new();
+        // `[A] => A => List[A]` is read as the function type it erases to.
+        if allow_arrow {
+            self.skip_poly_clause();
+        }
         loop {
             match self.peek().clone() {
                 Tok::Ident(w) if stop_with && !s.is_empty() && (w == "with" || w == "as") => break,
@@ -4642,10 +4761,30 @@ impl Parser {
         )
     }
 
-    /// Whether the cursor begins a lambda: `ident =>` or a `( … ) =>` parameter
-    /// list. Scans a balanced paren group to find the token after `)`.
+    /// The position after `[A] =>`, the type-parameter clause of a polymorphic
+    /// function literal or type, when the cursor is on one.
+    fn poly_arrow(&self) -> Option<usize> {
+        let mut depth = 0;
+        for (i, t) in self.toks.iter().enumerate().skip(self.pos) {
+            match t.kind {
+                Tok::LBracket => depth += 1,
+                Tok::RBracket => depth -= 1,
+                Tok::Eof => return None,
+                _ => {}
+            }
+            if depth == 0 {
+                let arrow = self.toks.get(i + 1).map(|t| &t.kind);
+                return matches!(arrow, Some(Tok::FatArrow)).then_some(i + 2);
+            }
+        }
+        None
+    }
+
+    /// Whether the cursor begins a lambda: `ident =>`, a `( … ) =>` parameter
+    /// list, or either after a polymorphic literal's `[A] =>`. Scans a balanced paren group to find the token after `)`.
     fn at_lambda_start(&self) -> bool {
         match self.peek() {
+            Tok::LBracket => self.poly_arrow().is_some(),
             Tok::Ident(_) => self.peek_at(1).is_arrow(),
             Tok::LParen => {
                 let mut depth = 0;
@@ -4701,11 +4840,21 @@ impl Parser {
         Ok(function_literal(params, contextual, body, line))
     }
 
+    /// Step over the `[A] =>` of a polymorphic function literal or type.
+    fn skip_poly_clause(&mut self) {
+        if self.is(&Tok::LBracket) {
+            if let Some(next) = self.poly_arrow() {
+                self.pos = next;
+            }
+        }
+    }
+
     /// A function literal's parameter list, through the `=>`: a single bare
     /// identifier or a parenthesized (optionally typed) list, and whether the
     /// arrow is a context function's `?=>`.
     fn lambda_params(&mut self) -> Result<(Vec<LambdaParam>, bool), String> {
         let mut params = Vec::new();
+        self.skip_poly_clause();
         if self.is(&Tok::LParen) {
             self.advance();
             self.skip_seps();

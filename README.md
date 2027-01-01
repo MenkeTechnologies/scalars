@@ -311,6 +311,8 @@ Implemented and checked against the reference `scala`:
   member `class` may be declared after the statement that constructs it. A
   `class Q` beside an `object Q` is the companion idiom and compiles; a genuine
   redeclaration is refused rather than silently resolved to one of the two.
+- **`export` clauses** — `export engine.{start, stop as halt, *}` in a class,
+  trait or object body forwards to the members of a field or object.
 - **Scala 3 `enum`** — the simple form (`enum Color { case Red, Green }`), the
   ADT form (`case Circle(r: Double)`, type parameters allowed) and a mix, in
   braces or indentation, with `def`s and `val`s in the body, and the

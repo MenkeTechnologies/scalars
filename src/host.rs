@@ -15386,6 +15386,7 @@ fn boxed_member(module: &str, name: &str, args: &[Value]) -> Result<Value, Strin
         ("java.Double" | "java.Float", "toString", 1) => {
             Ok(Value::str(format_double(num_f64(&args[0]))))
         }
+        ("java.String", STRING_INIT, _) => string_init(args).map(Value::str),
         ("java.String", "valueOf" | "copyValueOf", 1) if char_array_text(&args[0]).is_some() => {
             Ok(Value::str(char_array_text(&args[0]).unwrap_or_default()))
         }
@@ -23643,6 +23644,81 @@ fn java_lines(s: &str) -> Vec<&str> {
         out.push(&s[start..]);
     }
     out
+}
+
+/// The member a `new String(…)` is compiled to.
+pub const STRING_INIT: &str = "<init>";
+
+/// A `java.lang.String` constructor: of nothing, a string or builder, an
+/// `Array[Char]`, or an `Array[Byte]` decoded by a charset (UTF-8 when none is
+/// named); either array takes an offset and a count.
+fn string_init(args: &[Value]) -> Result<String, String> {
+    let Some((source, rest)) = args.split_first() else {
+        return Ok(String::new());
+    };
+    let Some((SeqKind::Array, items)) = seq_kind_items(source) else {
+        return Ok(scala_str(source));
+    };
+    let (range, charset) = match rest {
+        [] => (None, None),
+        [charset] => (None, Some(charset)),
+        [offset, count] => (Some((offset, count)), None),
+        [offset, count, charset] => (Some((offset, count)), Some(charset)),
+        _ => return Err("scalars: new String: too many arguments".to_string()),
+    };
+    let items = match range {
+        None => &items[..],
+        Some((offset, count)) => {
+            let (from, count) = (offset.to_int(), count.to_int());
+            if from < 0 || count < 0 || from > items.len() as i64 - count {
+                return Err(format!(
+                    "scalars: java.lang.StringIndexOutOfBoundsException: Range [{from}, {from} + {count}) out of bounds for length {}",
+                    items.len()
+                ));
+            }
+            &items[from as usize..(from + count) as usize]
+        }
+    };
+    if items.iter().any(|v| as_char(v).is_some()) {
+        return Ok(items.iter().map(scala_str).collect());
+    }
+    let bytes: Vec<u8> = items.iter().map(|v| v.to_int() as u8).collect();
+    let charset = charset.map_or("UTF-8".to_string(), |c| c.as_str_cow().into_owned());
+    java_decode_text(&bytes, &charset)
+        .ok_or_else(|| format!("scalars: java.io.UnsupportedEncodingException: {charset}"))
+}
+
+/// The inverse of [`java_encode`]: a malformed sequence is U+FFFD.
+fn java_decode_text(bytes: &[u8], charset: &str) -> Option<String> {
+    let utf16 = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = bytes.chunks_exact(2).map(|b| unit([b[0], b[1]])).collect();
+        let mut text = String::from_utf16_lossy(&units);
+        if bytes.len() % 2 == 1 {
+            text.push(char::REPLACEMENT_CHARACTER);
+        }
+        text
+    };
+    Some(match charset.to_ascii_uppercase().as_str() {
+        "UTF-8" | "UTF8" => String::from_utf8_lossy(bytes).into_owned(),
+        "ISO-8859-1" | "ISO8859_1" | "ISO_8859_1" | "LATIN1" | "ISO8859-1" => {
+            bytes.iter().map(|&b| char::from(b)).collect()
+        }
+        "US-ASCII" | "ASCII" => bytes
+            .iter()
+            .map(|&b| match b.is_ascii() {
+                true => char::from(b),
+                false => char::REPLACEMENT_CHARACTER,
+            })
+            .collect(),
+        "UTF-16" => match bytes {
+            [0xff, 0xfe, rest @ ..] => utf16(rest, u16::from_le_bytes),
+            [0xfe, 0xff, rest @ ..] => utf16(rest, u16::from_be_bytes),
+            _ => utf16(bytes, u16::from_be_bytes),
+        },
+        "UTF-16BE" => utf16(bytes, u16::from_be_bytes),
+        "UTF-16LE" => utf16(bytes, u16::from_le_bytes),
+        _ => return None,
+    })
 }
 
 /// `String.getBytes(charset)` for the standard charsets (by name, any case,

@@ -1297,6 +1297,20 @@ reported as parse/compile errors, never silently mis-run.
   its `Label` is a given of the block: a `using Label[T]` clause or a context
   function receives it, `break(v)(using l)` names it, and a literal or a typed
   name passed to `break` skips an inner label of another primitive type.
+- **`export` clauses.** In a class, trait or object body each exported member
+  becomes a forwarding `def` (`src/export.rs`), with `as` renames, `as _` and
+  the wildcard. A member of a LIBRARY type (`export buf.{size, map}`) has no
+  signature here, so it is forwarded for argument lists of up to three and its
+  wildcard is refused; a wildcard also exports what is `private` in the source,
+  and an exported type or given is not modelled. At the top level, in the entry
+  object and in a block, a clause is read as the import of the same names.
+- **Polymorphic function literals** (`[A] => (a: A) => List(a)`) and their types
+  are read as the function they erase to; an interpolated pattern heads a `val`
+  (`val s"$a-$b" = …`); `infix`, `inline` and `transparent` are member
+  modifiers.
+- **`new String(…)`** of an `Array[Byte]` printed the array. It decodes UTF-8 or
+  the named charset, takes an offset and a count, and may be written
+  `String(…)`.
 - **A local `def`'s captures follow every clause.** `def add(a: Int)(b: Int) =
   a + b + k` inside a `def` with a local `k` passed `k` as `b` in `add(1)(2)`,
   and one with a `using` clause passed it as the instance. `L()` on a local
@@ -1873,9 +1887,7 @@ reported as parse/compile errors, never silently mis-run.
   repeated last parameter (`rest: String*`, read by
   `CommandLineParser.parseRemainingArguments`); `inline` parameters, `inline
   if` and `inline x match`; the JDK `String.lines` stream and the deprecated
-  `prefixLength`. Still open from the same sweep: `export` clauses (`export
-  in.{hello}` in a class body, `export A.*` in an object — the forwarders are
-  not generated, so the member reports `not a member`), and `scala.io.Source`
+  `prefixLength`. Still open from the same sweep: `scala.io.Source`
   (no reader at all; `Using(Source.fromString(s))(…)` answers a `Failure`).
   (`Regex.unapplySeq`, `super.m` inside a singleton `object`, the immutable
   `ListMap`, a `case class` with a SECOND parameter list — whose product is the

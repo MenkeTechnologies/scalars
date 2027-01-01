@@ -5879,17 +5879,14 @@ impl Compiler {
                 self.b.emit(Op::CallBuiltin(crate::host::MATH_CTX, 2), line);
                 return Ok(());
             }
-            if matches!(name, "String" | "java.lang.String") && args.len() <= 1 {
-                let text = match args.first() {
-                    Some(a) => Expr::Method {
-                        recv: Box::new(Expr::Var("String".to_string())),
-                        name: "valueOf".to_string(),
-                        args: vec![a.clone()],
-                        line,
-                    },
-                    None => Expr::Str(String::new()),
+            if matches!(name, "String" | "java.lang.String") {
+                let build = Expr::Method {
+                    recv: Box::new(Expr::Var("String".to_string())),
+                    name: crate::host::STRING_INIT.to_string(),
+                    args: args.to_vec(),
+                    line,
                 };
-                return self.expr(&text);
+                return self.expr(&build);
             }
             if name == "Regex" && args.len() == 1 {
                 self.expr(&args[0])?;
@@ -10258,7 +10255,7 @@ impl Compiler {
         // proxy only where no term `C` exists, so it is the last binding tried,
         // after every method, local, companion `apply` and import above. A
         // trait has no constructor to proxy.
-        if self.classes.get(name).is_some_and(|m| !m.is_trait) {
+        if name == "String" || self.classes.get(name).is_some_and(|m| !m.is_trait) {
             return self.construct(name, args, line);
         }
         // `Tuple1(a)` … `Tuple22(…)` — the case-class `apply` of `scala.TupleN`,
