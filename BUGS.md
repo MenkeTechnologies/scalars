@@ -1308,6 +1308,10 @@ reported as parse/compile errors, never silently mis-run.
   are read as the function they erase to; an interpolated pattern heads a `val`
   (`val s"$a-$b" = …`); `infix`, `inline` and `transparent` are member
   modifiers.
+- **`copy(…)` with no receiver** inside a case class is `this.copy(…)`; a
+  second parameter list follows it (`p.copy(age = 3)("note")`) and follows a
+  first one short of its defaults (`Person("Al")("note")`). `h *: t` splits a
+  tuple in a pattern; `EmptyTuple` and a tuple's `map` are not modelled.
 - **`new String(…)`** of an `Array[Byte]` printed the array. It decodes UTF-8 or
   the named charset, takes an offset and a count, and may be written
   `String(…)`.
@@ -2527,42 +2531,27 @@ against the same pair.
 declares a member sharing the name (`class Thing { def abs: Int = 5 }` makes
 every `abs` suspect), because a stdlib width rule must not outrank a user
 declaration. Receivers that are literals, or whose numeric width is already
-proven, are exempt. Two costs of that rule are unfixed:
+proven, are exempt. One cost of that rule is unfixed:
 
 **A receiver of unproven width answers the unnarrowed result.** The exemption
-is driven by `num_ty`, so a receiver it cannot prove — an `if`, for instance —
-stays poisoned and the result is not narrowed to 32 bits:
+is driven by `num_ty`, so a receiver it cannot prove — a `def` with no declared
+result, an `Option`'s element, a `match` — stays poisoned and the result is not
+narrowed to 32 bits:
 
-    class Thing { def abs: Int = 5 }
-    println((if (true) -2147483648 else 0).abs)   // scala: -2147483648
-                                                  // scalars: 2147483648
+    def pick(b: Boolean) = if b then -2147483648 else 0
+    println(pick(true).abs)    // scala: -2147483648, scalars: 2147483648
 
-The instinct here is that skipping a narrow is the conservative choice. It is
-not. **Declining to narrow is not the safe direction, because the `Int`
-boundary is exactly where the widths disagree** — `abs` is the operation whose
-answer differs between 32 and 64 bits, so refusing to commit to a width does
-not abstain, it silently picks the 64-bit one. `(-2147483648).abs` and `x.abs`
-for a proven `x` are both correct; only the unproven receiver is wrong.
+Declining to narrow is not the safe direction: the `Int` boundary is where the
+widths disagree, so an unproven receiver silently takes the 64-bit answer. The
+same gap shows in plain arithmetic on any unproven `Int` (`pick(false) +
+2147483647 + 1`, `Some(2147483647).map(_ + 1)`, a `case h :: t` binder, a
+tuple's `_1`, a `Map`'s values), with no name collision needed. An `if` whose
+branches agree is typed by them.
 
-**Compile time is exponential in the length of the method chain.** Deciding the
-exemption calls `num_ty` on the receiver, which re-enters `method_width` for a
-method-call receiver, which asks about *its* receiver in turn — so an `n`-link
-chain is walked about `2^n` times. Measured on a chain of `x.abs.abs…` with
-`Thing` declared:
-
-    depth 16   0.15s
-    depth 18   0.35s
-    depth 20   2.22s
-    depth 22   7.76s
-    depth 26   136s
-
-Roughly a doubling per link. Programs without a colliding member name are
-unaffected — the name is tested first and answers `false` before any receiver
-is walked — so this needs both a collision and a deep chain. The fix is to
-memoise the width walk or to prove the common receiver shapes without
-re-entering `num_ty`; simply treating every non-literal receiver as unprovable
-is NOT a fix, because it produces the wrong answer above for `(-2147483648 + 0).abs`
-as well.
+The width, type and class of each link of a receiver chain are worked out once
+(`Compiler::on_chain`). Each asked the others about the link before it, so
+compiling a chain such as `x.abs.abs…` beside a class declaring `abs` took
+time exponential in its length.
 
 ## Operational: a fuzz number from a shared checkout is not trustworthy
 

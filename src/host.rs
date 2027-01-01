@@ -8543,6 +8543,8 @@ fn value_is_type(v: &Value, ty: &str) -> bool {
         // class). Both are shape tests, not `==` against a singleton.
         "Nil" => with_seq(v, |k, xs| k == SeqKind::List && xs.is_empty()).unwrap_or(false),
         "::" => with_seq(v, |k, xs| k == SeqKind::List && !xs.is_empty()).unwrap_or(false),
+        // What an `h *: t` pattern tests.
+        "NonEmptyTuple" => matches!(seq_or_tuple_len(v), Some(n) if n > 0),
         // `TupleN` — the type a tuple pattern (`case (a, b) =>`) tests against.
         _ if ty.starts_with("Tuple") => match ty[5..].parse::<usize>() {
             Ok(n) => matches!(seq_or_tuple_len(v), Some(len) if len == n),

@@ -3883,7 +3883,7 @@ impl Parser {
                 let binder = matches!(self.peek_at(1), Tok::Assign | Tok::Colon | Tok::Comma);
                 (n.chars().next().is_some_and(char::is_uppercase) && !binder)
                     || matches!(self.peek_at(1), Tok::ColonColon | Tok::At | Tok::LParen)
-                    || matches!(self.peek_at(1), Tok::Op(o) if o == "+:" || o == ":+")
+                    || matches!(self.peek_at(1), Tok::Op(o) if o == "+:" || o == ":+" || o == "*:")
             }
             _ => false,
         }
@@ -6753,15 +6753,19 @@ impl Parser {
         Ok(head)
     }
 
-    /// The right-associative `h +: t` pattern — see [`Self::pattern_cons`].
+    /// The right-associative `h +: t` and `h *: t` patterns — see [`Self::pattern_cons`].
     fn pattern_prepend(&mut self) -> Result<Pattern, String> {
         let head = self.pattern_primary()?;
-        if matches!(self.peek(), Tok::Op(o) if o == "+:") {
+        let op = match self.peek() {
+            Tok::Op(o) if o == "+:" || o == "*:" => Some(o.clone()),
+            _ => None,
+        };
+        if let Some(name) = op {
             self.advance();
             self.skip_seps();
             let tail = self.pattern_prepend()?;
             return Ok(Pattern::Constructor {
-                name: "+:".to_string(),
+                name,
                 elems: vec![head, tail],
             });
         }

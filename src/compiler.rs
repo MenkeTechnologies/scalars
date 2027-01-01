@@ -30,6 +30,14 @@ const RANGE_LIST_CALL: &str = "$range_list";
 /// not called for that comprehension.
 const FOR_IDENTITY: &str = "$forid";
 
+/// What [`Compiler::on_chain`] has worked out about one link of a chain.
+#[derive(Default)]
+struct Link {
+    width: Option<NumTy>,
+    ty: Option<Option<String>>,
+    class: Option<Option<String>>,
+}
+
 struct Compiler {
     b: ChunkBuilder,
     /// Distinguishes synthetic `for` upper-bound locals so nested loops do not
@@ -125,6 +133,9 @@ struct Compiler {
     /// of the bindings, innermost last. Interior mutability because the width
     /// analysis is otherwise a read-only walk.
     body_params: std::cell::RefCell<Vec<(String, NumTy)>>,
+    /// The links of the receiver chains under analysis, with what is already
+    /// known of each (see [`Compiler::on_chain`]).
+    links: std::cell::RefCell<HashMap<*const Expr, Link>>,
     /// Every user `def`'s declared return width, by name. Scala infers a `def`'s
     /// result type from its body when the annotation is omitted; this frontend
     /// does not, so an unannotated `def` is absent here and its calls stay
@@ -1067,6 +1078,7 @@ fn compile_inner(prog: &Program, debug: bool) -> Result<Chunk, String> {
         widths: HashMap::new(),
         lambda_param_widths: Vec::new(),
         body_params: std::cell::RefCell::new(Vec::new()),
+        links: std::cell::RefCell::new(HashMap::new()),
         def_widths: prog
             .functions
             .iter()
@@ -2338,7 +2350,7 @@ impl Compiler {
             let uses_this = free_vars(params, body).iter().any(|n| {
                 fields.contains(n)
                     || self.class_defines_method(&cname, n)
-                    || matches!(n.as_str(), "getClass" | "toString" | "hashCode")
+                    || matches!(n.as_str(), "getClass" | "toString" | "hashCode" | "copy")
             }) || self
                 .implicits
                 .nested()
@@ -2965,17 +2977,24 @@ impl Compiler {
             // receiver's kind (`init` of a `Vector` is a `Vector`), because
             // they come from its own `tail`/`init`.
             Pattern::Constructor { name, elems }
-                if matches!(name.as_str(), "+:" | ":+" | "#::")
+                if matches!(name.as_str(), "+:" | ":+" | "#::" | "*:")
                     && elems.len() == 2
                     && !self.classes.contains_key(name) =>
             {
                 // `#::` (`LazyList.#::.unapply`) accepts only a `LazyList`, split
                 // into `head` and `tail` like `+:`.
-                let ty = if name == "#::" { "LazyList" } else { "Seq" };
+                // `*:` splits a tuple, whose type test already says non-empty.
+                let ty = match name.as_str() {
+                    "#::" => "LazyList",
+                    "*:" => "NonEmptyTuple",
+                    _ => "Seq",
+                };
                 self.emit_type_test(vplace, ty, fail_jumps);
-                let ne = self.bind_accessor(vplace, "nonEmpty", "ne");
-                self.emit_load(ne);
-                fail_jumps.push(self.b.emit(Op::JumpIfFalse(0), 0));
+                if name != "*:" {
+                    let ne = self.bind_accessor(vplace, "nonEmpty", "ne");
+                    self.emit_load(ne);
+                    fail_jumps.push(self.b.emit(Op::JumpIfFalse(0), 0));
+                }
                 let (first, second) = if name != ":+" {
                     ("head", "tail")
                 } else {
@@ -6402,6 +6421,10 @@ impl Compiler {
     /// can name one for. `None` where it cannot — which stops inference rather
     /// than guessing.
     fn static_type_name(&self, e: &Expr) -> Option<String> {
+        self.on_chain(e, |l| &mut l.ty, || self.static_type_of(e))
+    }
+
+    fn static_type_of(&self, e: &Expr) -> Option<String> {
         if let Expr::Call { name, args, .. } = e {
             if name == crate::parser::TYPED {
                 if let [_, Expr::Str(ty)] = args.as_slice() {
@@ -7401,6 +7424,22 @@ impl Compiler {
                 return self.var_bulk_assign(v, name, arg, line);
             }
         }
+        // `p.copy(age = 3)("w")`: the class's second parameter list.
+        if let (Expr::Copy { recv, updates, .. }, "apply") = (recv, name) {
+            let rest = self.class_of(recv).and_then(|class| {
+                let first = *self.first_lists.get(&class)?;
+                let meta = self.classes.get(&class)?;
+                Some(meta.field_names[first..meta.arity].to_vec())
+            });
+            if let Some(rest) = rest {
+                let second = rest.into_iter().map(Some).zip(args.iter().cloned());
+                return self.expr(&Expr::Copy {
+                    recv: recv.clone(),
+                    updates: updates.iter().cloned().chain(second).collect(),
+                    line,
+                });
+            }
+        }
         // `StringContext(…).f(args…)` — the `f` interpolator, which Scala
         // expands at compile time and so only on a literal `StringContext`.
         if name == "f" && self.static_type_name(recv).as_deref() == Some("StringContext") {
@@ -7461,38 +7500,26 @@ impl Compiler {
         // `P(1)("t")` / `new P(1)("t")` — a construction of a class whose
         // primary constructor has several parameter lists: the later list is
         // not an `apply` on the instance but the rest of the constructor call.
-        if name == "apply" {
-            let joined = match recv {
-                Expr::Call {
-                    name: cls,
-                    args: first,
-                    line,
-                } if self.first_lists.get(cls).is_some_and(|n| *n == first.len()) => {
-                    let mut all = first.clone();
-                    all.extend_from_slice(args);
-                    Some(Expr::Call {
-                        name: cls.clone(),
-                        args: all,
-                        line: *line,
-                    })
+        // Named, so that a first list short of its defaults stays aligned.
+        if let (Expr::Call { name: cls, .. } | Expr::New { name: cls, .. }, "apply") = (recv, name)
+        {
+            let second: Option<Vec<Expr>> = self.first_lists.get(cls).and_then(|&first| {
+                let fields = self.classes.get(cls)?.field_names.get(first..)?;
+                let named = fields.iter().zip(args).map(|(f, a)| match a {
+                    Expr::NamedArg { .. } => a.clone(),
+                    _ => Expr::NamedArg {
+                        name: f.clone(),
+                        value: Box::new(a.clone()),
+                    },
+                });
+                Some(named.collect())
+            });
+            if let Some(second) = second {
+                let mut joined = recv.clone();
+                if let Expr::Call { args, .. } | Expr::New { args, .. } = &mut joined {
+                    args.extend(second);
                 }
-                Expr::New {
-                    name: cls,
-                    args: first,
-                    line,
-                } if self.first_lists.get(cls).is_some_and(|n| *n == first.len()) => {
-                    let mut all = first.clone();
-                    all.extend_from_slice(args);
-                    Some(Expr::New {
-                        name: cls.clone(),
-                        args: all,
-                        line: *line,
-                    })
-                }
-                _ => None,
-            };
-            if let Some(e) = joined {
-                return self.expr(&e);
+                return self.expr(&joined);
             }
         }
         // `MathContext.DECIMAL32` / `DECIMAL64` / `DECIMAL128` / `UNLIMITED`.
@@ -10250,6 +10277,21 @@ impl Compiler {
         if matches!(name, "identity" | "locally") && args.len() == 1 {
             return self.expr(&args[0]);
         }
+        // A case class's synthesized `copy`, called on itself.
+        if name == "copy" && self.current_class.is_some() {
+            let updates = args
+                .iter()
+                .map(|a| match a {
+                    Expr::NamedArg { name, value } => (Some(name.clone()), (**value).clone()),
+                    positional => (None, positional.clone()),
+                })
+                .collect();
+            return self.expr(&Expr::Copy {
+                recv: Box::new(Expr::Var("this".to_string())),
+                updates,
+                line,
+            });
+        }
         // `C(args)` for a PLAIN class is `new C(args)`: Scala 3's creator
         // application (a constructor proxy on the companion). Scala adds the
         // proxy only where no term `C` exists, so it is the last binding tried,
@@ -10715,6 +10757,10 @@ impl Compiler {
     /// lets a field or method access on a value be typed: `val b = new Box(…)`
     /// records `Box`, so `b.n` can read `Box`'s declared field width.
     fn class_of(&self, e: &Expr) -> Option<String> {
+        self.on_chain(e, |l| &mut l.class, || self.class_named_by(e))
+    }
+
+    fn class_named_by(&self, e: &Expr) -> Option<String> {
         if let Some(t) = self.typed_call_result(e) {
             return Some(base_type(&t)).filter(|t| self.classes.contains_key(t));
         }
@@ -10864,6 +10910,10 @@ impl Compiler {
     /// The statically known numeric width of `e` — see [`NumTy`]. Everything
     /// this cannot prove answers [`NumTy::Unknown`], which suppresses narrowing.
     fn num_ty(&self, e: &Expr) -> NumTy {
+        self.on_chain(e, |l| &mut l.width, || self.num_ty_of(e))
+    }
+
+    fn num_ty_of(&self, e: &Expr) -> NumTy {
         match e {
             Expr::Int(_) => NumTy::Int,
             Expr::Long(_) => NumTy::Long,
@@ -10894,6 +10944,19 @@ impl Compiler {
             Expr::Method {
                 recv, name, args, ..
             } => self.method_width(recv, name, args),
+            // Branches of one width; any other pair is a union of the two.
+            Expr::If {
+                then,
+                els: Some(els),
+                ..
+            } => {
+                let w = self.num_ty(then);
+                if w == self.num_ty(els) {
+                    w
+                } else {
+                    NumTy::Unknown
+                }
+            }
             // A call to a user `def` with a declared return type. This is the
             // only width a call site can know: the body is compiled separately
             // and its result is whatever the annotation promised.
@@ -10933,6 +10996,52 @@ impl Compiler {
             }
             _ => NumTy::Unknown,
         }
+    }
+
+    /// The answer `work` gives for `e`, worked out once per link of the receiver
+    /// chain `e` heads (`a.b.c`, `a + b + c`). The width, type and class of a
+    /// link each ask several questions of the link before it, so an unmemoized
+    /// walk multiplies with every link.
+    fn on_chain<T: Clone>(
+        &self,
+        e: &Expr,
+        slot: fn(&mut Link) -> &mut Option<T>,
+        work: impl FnOnce() -> T,
+    ) -> T {
+        if !matches!(e, Expr::Method { .. } | Expr::Binary { .. }) {
+            return work();
+        }
+        let key = std::ptr::from_ref(e);
+        if let Some(link) = self.links.borrow_mut().get_mut(&key) {
+            if let Some(known) = slot(link) {
+                return known.clone();
+            }
+        }
+        // The outermost link owns the entries: every link outlives this call,
+        // so its address names it for as long as its entry is here.
+        let mut owned = Vec::new();
+        if !self.links.borrow().contains_key(&key) {
+            let mut at = e;
+            loop {
+                owned.push(std::ptr::from_ref(at));
+                at = match at {
+                    Expr::Method { recv, .. } => recv,
+                    Expr::Binary { lhs, .. } => lhs,
+                    _ => break,
+                };
+            }
+            let mut links = self.links.borrow_mut();
+            links.extend(owned.iter().map(|&l| (l, Link::default())));
+        }
+        let answer = work();
+        let mut links = self.links.borrow_mut();
+        if let Some(link) = links.get_mut(&key) {
+            *slot(link) = Some(answer.clone());
+        }
+        for l in &owned {
+            links.remove(l);
+        }
+        answer
     }
 
     /// Whether `e` is statically a `Byte` or a `Short`: a binding declared at
