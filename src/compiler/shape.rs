@@ -12,6 +12,7 @@
 //! widened by this.
 
 use super::*;
+use std::borrow::Cow;
 
 /// The type of an expression that does not return (`throw`).
 const NOTHING: &str = "Nothing";
@@ -83,7 +84,7 @@ const SAME_TYPE: &[&str] = &[
 
 /// The unqualified head and the type arguments of a type's text; a tuple's
 /// head is empty.
-fn parts(ty: &str) -> (&str, Vec<&str>) {
+pub(crate) fn parts(ty: &str) -> (&str, Vec<&str>) {
     if let Some(inner) = ty.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
         return ("", split_type_args(inner));
     }
@@ -97,7 +98,7 @@ fn parts(ty: &str) -> (&str, Vec<&str>) {
 }
 
 /// The parameter and result types of a function type.
-fn function_parts(ty: &str) -> Option<(Vec<&str>, &str)> {
+pub(crate) fn function_parts(ty: &str) -> Option<(Vec<&str>, &str)> {
     let mut depth = 0i32;
     for (i, c) in ty.char_indices() {
         match c {
@@ -123,6 +124,13 @@ fn join(a: Option<String>, b: Option<String>) -> Option<String> {
         return Some(b);
     }
     (b == NOTHING || a == b).then_some(a)
+}
+
+/// The type all the branches have, each given with its own, after
+/// [`harmonize`] has converted the constants among them.
+fn join_all(branches: Vec<(&Expr, Option<String>)>) -> Option<String> {
+    let same = branches.iter().map(|(_, t)| t.clone()).reduce(join)?;
+    same.or_else(|| harmonize::harmonic_type(branches.into_iter()))
 }
 
 /// The type of an arithmetic operation on two numeric types.
@@ -153,15 +161,14 @@ impl Compiler {
             }
             Expr::Block(stmts) => return self.block_shape(stmts),
             Expr::If { then, els, .. } => {
-                return join(self.shape(then), self.shape(els.as_deref()?));
+                let els = els.as_deref()?;
+                return join_all(vec![(then, self.shape(then)), (els, self.shape(els))]);
             }
-            Expr::Match { scrut, arms } => return self.arms_shape(self.shape(scrut), arms),
+            Expr::Match { scrut, arms } => {
+                return self.arms_shape(None, self.shape(scrut), arms);
+            }
             Expr::Try { body, catches, .. } => {
-                let body = self.block_shape(body);
-                return match catches.is_empty() {
-                    true => body,
-                    false => join(body, self.arms_shape(None, catches)),
-                };
+                return self.arms_shape(Some(body), None, catches);
             }
             Expr::Throw { .. } => return Some(NOTHING.to_string()),
             Expr::ForYield { enums, body } => {
@@ -185,12 +192,6 @@ impl Compiler {
             },
             Expr::Method {
                 recv, name, args, ..
-            } if self.widening_type_args => {
-                let rt = self.shape(recv)?;
-                return self.scalar_shape(&rt, name, args);
-            }
-            Expr::Method {
-                recv, name, args, ..
             } => self.method_shape(recv, name, args),
             Expr::Call { name, args, .. } if name == crate::parser::TYPED => {
                 match args.as_slice() {
@@ -211,8 +212,11 @@ impl Compiler {
                     _ => None,
                 }
             }
-            Expr::Call { .. } | Expr::New { .. } if self.widening_type_args => return None,
+            Expr::Call { name, .. } if name == crate::parser::TYPE_APPLY => {
+                return self.typed_call_result(e).map(|t| normalize_type(&t));
+            }
             Expr::Call { name, args, .. } => self.call_shape(name, args),
+            Expr::New { name, args, .. } => return self.instance_shape(name, args),
             Expr::Collection { ctor, elems, targs } if targs.is_empty() => {
                 self.literal_shape(ctor, elems)
             }
@@ -234,7 +238,7 @@ impl Compiler {
             Some(w) => w
                 .shape
                 .clone()
-                .or_else(|| w.ty.clone().filter(|_| !self.widening_type_args))
+                .or_else(|| w.ty.clone())
                 .or_else(|| w.num.name().map(str::to_string)),
             None if self.vals.contains_key(name) => None,
             None => self.call_shape(name, &[]),
@@ -245,7 +249,22 @@ impl Compiler {
     fn block_shape(&self, stmts: &[Stmt]) -> Option<String> {
         let (last, init) = stmts.split_last()?;
         let mark = self.body_params.borrow().len();
-        for s in init {
+        self.push_locals(init);
+        let shape = match &last.kind {
+            StmtKind::Expr(e) => self.shape(e),
+            StmtKind::If { then, els, .. } if !els.is_empty() => {
+                let branches = [Expr::Block(then.clone()), Expr::Block(els.clone())];
+                join_all(branches.iter().map(|b| (b, self.shape(b))).collect())
+            }
+            _ => None,
+        };
+        self.body_params.borrow_mut().truncate(mark);
+        shape
+    }
+
+    /// Record the types of the bindings `stmts` declare, for what follows them.
+    pub(super) fn push_locals(&self, stmts: &[Stmt]) {
+        for s in stmts {
             let bound = match &s.kind {
                 StmtKind::Local { name, ty, init, .. } => {
                     vec![(name.clone(), self.local_shape(ty.as_deref(), init.as_ref()))]
@@ -257,15 +276,6 @@ impl Compiler {
             };
             self.push_shapes(bound);
         }
-        let shape = match &last.kind {
-            StmtKind::Expr(e) => self.shape(e),
-            StmtKind::If { then, els, .. } if !els.is_empty() => {
-                join(self.block_shape(then), self.block_shape(els))
-            }
-            _ => None,
-        };
-        self.body_params.borrow_mut().truncate(mark);
-        shape
     }
 
     /// The type of a binding, from its annotation or else its initializer.
@@ -276,19 +286,38 @@ impl Compiler {
         }
     }
 
-    fn arms_shape(&self, scrut: Option<String>, arms: &[MatchArm]) -> Option<String> {
-        arms.iter()
-            .map(|arm| {
-                let mark = self.body_params.borrow().len();
-                self.push_shapes(self.binder_shapes(&arm.pat, scrut.as_deref()));
-                let shape = self.block_shape(&arm.body);
-                self.body_params.borrow_mut().truncate(mark);
-                shape
-            })
-            .reduce(join)?
+    /// The type of a `match` on a scrutinee of type `scrut`, or of a `try` with
+    /// the body `body`.
+    fn arms_shape(
+        &self,
+        body: Option<&Vec<Stmt>>,
+        scrut: Option<String>,
+        arms: &[MatchArm],
+    ) -> Option<String> {
+        let blocks: Vec<Expr> = body
+            .into_iter()
+            .chain(arms.iter().map(|arm| &arm.body))
+            .map(|b| Expr::Block(b.clone()))
+            .collect();
+        let bodies = blocks
+            .iter()
+            .zip(body.map(|_| None).into_iter().chain(arms.iter().map(Some)));
+        join_all(
+            bodies
+                .map(|(block, arm)| {
+                    let mark = self.body_params.borrow().len();
+                    if let Some(arm) = arm {
+                        self.push_shapes(self.binder_shapes(&arm.pat, scrut.as_deref()));
+                    }
+                    let shape = self.shape(block);
+                    self.body_params.borrow_mut().truncate(mark);
+                    (block, shape)
+                })
+                .collect(),
+        )
     }
 
-    fn push_shapes(&self, bound: Vec<(String, Option<String>)>) {
+    pub(super) fn push_shapes(&self, bound: Vec<(String, Option<String>)>) {
         let bound = bound.into_iter().map(|(n, s)| (n, self.shape_width(s)));
         self.body_params.borrow_mut().extend(bound);
     }
@@ -399,22 +428,229 @@ impl Compiler {
         if self.func_sig.contains_key(name) {
             return None;
         }
-        if let Some(key) = self.sibling_key(name) {
-            return self.member_shape(&key);
+        if self.sibling_key(name).is_some() {
+            return self.member_result(&self.enclosing_type()?, name, args);
         }
         if args.is_empty() {
             let owner = self.current_object.as_ref()?;
-            return self.member_shape(&method_sub_name(owner, name));
+            return self.member_shape(owner, name);
         }
         if self.classes.contains_key(name) && !WRAPPERS.contains(&name) {
-            let plain = self.class_tparams.get(name).map_or(true, Vec::is_empty);
-            return plain.then(|| name.to_string());
+            return self.instance_shape(name, args);
         }
         // A binding applied: a function's result, or an element.
         if self.vals.contains_key(name) || self.widths.contains_key(name) {
             return self.applied(&self.name_shape(name)?);
         }
         self.wrapped(name, args)
+    }
+
+    /// The type of an instance of the class `name` constructed from `args`, its
+    /// type arguments inferred from them: `Cell(1)` is a `Cell[Int]`.
+    fn instance_shape(&self, name: &str, args: &[Expr]) -> Option<String> {
+        if !self.classes.contains_key(name) {
+            return None;
+        }
+        let tparams = self.class_tparams.get(name).map_or(&[][..], Vec::as_slice);
+        if tparams.is_empty() {
+            return Some(name.to_string());
+        }
+        let types = self.class_param_tys.get(name)?;
+        let args = &in_order(&self.classes[name].field_names, args)?;
+        let subst = self.solve(tparams, types.iter().cloned(), args)?;
+        closed(&format!("{name}[{}]", tparams.join(",")), tparams, &subst)
+    }
+
+    /// The types `vars` stand for in a call whose parameters have the types
+    /// `params`. `None` when two arguments disagree about one, which Scala
+    /// settles by a type this does not work out.
+    ///
+    /// The arguments are read left to right, as the clauses of a call are
+    /// typed: in `box.fold(1L)(_ + _)` the seed settles the type the function's
+    /// parameter has.
+    pub(super) fn solve(
+        &self,
+        vars: &[String],
+        params: impl Iterator<Item = Option<String>>,
+        args: &[Expr],
+    ) -> Option<Vec<(String, String)>> {
+        let mut subst = Vec::new();
+        for (ty, arg) in params.zip(args) {
+            let Some(ty) = ty else { continue };
+            if matches!(arg, Expr::NamedArg { .. }) {
+                return None;
+            }
+            let ty = substitute_type(&normalize_type(&ty), &subst);
+            if !is_open(&ty, vars) {
+                continue;
+            }
+            let found = match (arg, function_parts(&ty)) {
+                (Expr::Lambda { .. }, Some((inputs, _)))
+                    if inputs.iter().any(|t| is_open(t, vars)) =>
+                {
+                    None
+                }
+                (Expr::Lambda { .. }, Some((inputs, result))) => {
+                    let inputs: Vec<String> = inputs.iter().map(|t| t.to_string()).collect();
+                    self.lambda_shape(arg, &inputs)
+                        .map(|t| (result.to_string(), t))
+                }
+                _ => self.shape(arg).map(|t| (ty.clone(), seen_as(&t, &ty))),
+            };
+            let Some((pattern, actual)) = found else {
+                continue;
+            };
+            // An empty collection or a `throw` settles nothing.
+            if type_words(&actual).iter().any(|w| w == NOTHING) || actual.contains('?') {
+                continue;
+            }
+            let bound = subst.len();
+            if !unify_type(&pattern, &actual, vars, &mut subst) {
+                // Two heads that differ only leave the variable open; two types
+                // for one variable conflict.
+                if subst.len() == bound && vars.contains(&pattern) {
+                    return None;
+                }
+                subst.truncate(bound);
+            }
+        }
+        Some(subst)
+    }
+
+    /// The type of a call on the member `name`, its type declared or inferred,
+    /// with `args` on a receiver of type `recv`.
+    fn member_result(&self, recv: &str, name: &str, args: &[Expr]) -> Option<String> {
+        let (owner, key, ret) = self.owners(parts(recv).0)?.into_iter().find_map(|o| {
+            let key = method_sub_name(o, name);
+            let declared = self.func_ret_ty.get(&key).map(|t| normalize_type(t));
+            let ret = declared.or_else(|| self.inferred_ret.get(&key).cloned())?;
+            Some((o, key, ret))
+        })?;
+        let mut vars = self.class_tparams.get(owner).cloned().unwrap_or_default();
+        let own = self.func_type_params.get(&key).cloned().unwrap_or_default();
+        vars.extend(own.iter().cloned());
+        if !is_open(&ret, &vars) {
+            return Some(ret);
+        }
+        let mut subst = self.receiver_types(recv, owner);
+        if is_open(&ret, &own) {
+            let solved = self.solve(&own, self.member_params(&key, &subst)?, args)?;
+            subst.extend(solved);
+        }
+        closed(&ret, &vars, &subst)
+    }
+
+    /// The declared parameter types of the member `key`, its owner's type
+    /// parameters standing for what `known` says.
+    fn member_params<'a>(
+        &'a self,
+        key: &str,
+        known: &'a [(String, String)],
+    ) -> Option<impl Iterator<Item = Option<String>> + 'a> {
+        let (_, sig, _) = self.func_sig.get(key)?;
+        let of = |p: &ParamSig| p.ty.as_deref().map(|t| substitute_type(t, known));
+        Some(sig.iter().map(of))
+    }
+
+    /// The type `this` has in the body of the type `name`: `Cell[A]`.
+    pub(super) fn self_type(&self, name: &str) -> String {
+        match self.class_tparams.get(name).filter(|t| !t.is_empty()) {
+            Some(t) => format!("{name}[{}]", t.join(",")),
+            None => name.to_string(),
+        }
+    }
+
+    /// What the type parameters of `owner`, a supertype of the type `recv`,
+    /// stand for on a receiver of that type: nothing where the `extends`
+    /// clauses between them do not say.
+    fn receiver_types(&self, recv: &str, owner: &str) -> Vec<(String, String)> {
+        let (head, args) = parts(recv);
+        let tparams = self.class_tparams.get(head).map_or(&[][..], Vec::as_slice);
+        if args.len() != tparams.len() {
+            return Vec::new();
+        }
+        let args = args.into_iter().map(str::to_string);
+        let known: Vec<(String, String)> = tparams.iter().cloned().zip(args).collect();
+        if head == owner {
+            return known;
+        }
+        let parents = self.parent_types.get(head).into_iter().flatten();
+        parents
+            .map(|p| self.receiver_types(&substitute_type(&normalize_type(p), &known), owner))
+            .find(|found| !found.is_empty())
+            .unwrap_or_default()
+    }
+
+    /// The type `name` and its supertypes, in the order a member is looked up.
+    pub(super) fn owners<'a>(&'a self, name: &'a str) -> Option<Vec<&'a str>> {
+        let supers = match self.classes.get(name) {
+            Some(c) => &c.supers,
+            None => &self.objects.get(name)?.supers,
+        };
+        let supers = supers.iter().map(String::as_str);
+        Some(std::iter::once(name).chain(supers).collect())
+    }
+
+    /// `args` of a call on a member of the program, each function literal with
+    /// the type its parameter declares: in `cell.update(_ + 1)` on a
+    /// `Cell[Int]` the literal is an `Int => Int`. `None` when there is none to
+    /// type. `recv` is the receiver's type, or the class of `this`.
+    pub(super) fn member_literals(
+        &self,
+        recv: &str,
+        name: &str,
+        args: &[Expr],
+    ) -> Option<Vec<Expr>> {
+        if !args.iter().any(|a| matches!(a, Expr::Lambda { .. })) {
+            return None;
+        }
+        let (key, owner) = self.owners(parts(recv).0)?.into_iter().find_map(|o| {
+            let key = method_sub_name(o, name);
+            self.func_sig.contains_key(&key).then_some((key, o))
+        })?;
+        let (_, sig, _) = &self.func_sig[&key];
+        let own = self
+            .func_type_params
+            .get(&key)
+            .map_or(&[][..], Vec::as_slice);
+        let known = self.receiver_types(recv, owner);
+        let mut subst = self.solve(own, self.member_params(&key, &known)?, args)?;
+        subst.extend(known);
+        let typed = args.iter().enumerate().map(|(i, a)| match sig.get(i) {
+            Some(p) if !p.by_name && !p.vararg => {
+                let ty = p.ty.as_deref().map(|t| substitute_type(t, &subst));
+                typed_literal(a, ty.as_deref())
+            }
+            _ => a.clone(),
+        });
+        Some(typed.collect())
+    }
+
+    /// `args` of a member that stores them in the mutable collection or array
+    /// `recv`, as its elements are typed: `1` is a `Double` in `buf += 1` on an
+    /// `ArrayBuffer[Double]`. `None` when nothing changes.
+    pub(super) fn stored(&self, recv: &Expr, name: &str, args: &[Expr]) -> Option<Vec<Expr>> {
+        // How many of the arguments say where rather than what.
+        let places = match name {
+            "+=" | "addOne" | "append" | "prepend" | "enqueue" | "push" | "+=:" => 0,
+            "update" | "put" | "insert" | "getOrElseUpdate" => 1,
+            _ => return None,
+        };
+        let recv = self.shape(recv)?;
+        let (head, targs) = parts(&recv);
+        let elem = match targs.as_slice() {
+            [k, v] if places == 0 => format!("({k},{v})"),
+            [_, t] | [t] => t.to_string(),
+            _ => return None,
+        };
+        if self.classes.contains_key(head) || !is_wide(&elem) {
+            return None;
+        }
+        let typed = args.iter().enumerate().map(|(i, a)| match i < places {
+            true => a.clone(),
+            false => expect(a.clone(), &elem),
+        });
+        Some(typed.collect())
     }
 
     /// `Some(x)`, `Try(x)`, `Right(x)`, ….
@@ -450,41 +686,29 @@ impl Compiler {
 
     /// The result type of the `def` `name` called with `args`.
     fn def_result(&self, name: &str, args: &[Expr]) -> Option<String> {
-        if let Some(t) = self.func_ret_ty.get(name) {
-            return Some(normalize_type(&substitute_type(
-                t,
-                &self.infer_type_args(name, args),
-            )));
+        let declared = self.func_ret_ty.get(name).map(|t| normalize_type(t));
+        let ret = declared.or_else(|| self.inferred_ret.get(name).cloned())?;
+        let vars = self
+            .func_type_params
+            .get(name)
+            .map_or(&[][..], Vec::as_slice);
+        if !is_open(&ret, vars) {
+            return Some(ret);
         }
-        self.inferred_ret.get(name).cloned()
+        let (params, sig, _) = self.func_sig.get(name)?;
+        let args = &in_order(params, args)?;
+        let subst = self.solve(vars, sig.iter().map(|p| p.ty.clone()), args)?;
+        closed(&ret, vars, &subst)
     }
 
-    /// The declared or inferred type of the member `Owner$name`.
-    pub(super) fn member_shape(&self, key: &str) -> Option<String> {
-        let (owner, member) = key.rsplit_once('$')?;
-        let generic = self.class_tparams.get(owner).is_some_and(|t| !t.is_empty());
-        let supers = match self.classes.get(owner) {
-            Some(c) => &c.supers,
-            None => &self.objects.get(owner)?.supers,
-        };
-        std::iter::once(owner)
-            .chain(supers.iter().map(String::as_str))
-            .find_map(|o| {
-                let key = method_sub_name(o, member);
-                let declared = self.func_ret_ty.get(&key).filter(|_| !generic);
-                declared
-                    .map(|t| normalize_type(t))
-                    .or_else(|| self.inferred_ret.get(&key).cloned())
-            })
+    /// The type of the member `name` of `owner` in the body of `owner`.
+    pub(super) fn member_shape(&self, owner: &str, name: &str) -> Option<String> {
+        self.member_result(&self.self_type(owner), name, &[])
     }
 
     fn literal_shape(&self, ctor: &str, elems: &[Expr]) -> Option<String> {
         let head = simple_type_name_of(ctor);
-        let (first, rest) = elems.split_first()?;
-        let elem = self.shape(first)?;
-        if !rest.iter().all(|x| self.shape(x).as_ref() == Some(&elem)) {
-            return None;
-        }
+        let elem = join_all(elems.iter().map(|x| (x, self.shape(x))).collect())?;
         if MAPS.contains(&head) {
             let (tuple, kv) = parts(&elem);
             return (tuple.is_empty() && kv.len() == 2)
@@ -497,11 +721,15 @@ impl Compiler {
         if let Expr::Var(owner) = recv {
             let owner = self.companions.get(owner).unwrap_or(owner);
             if self.objects.contains_key(owner) {
-                return self.member_shape(&method_sub_name(owner, name));
+                return self.member_result(owner, name, args);
             }
         }
         if let Some(t) = self.factory_shape(recv, name, args) {
             return Some(t);
+        }
+        let joined = self.constructed_with(recv, name, args);
+        if let Some(call) = joined.or_else(|| self.uncurry(recv, name, args, 0)) {
+            return self.shape(&call);
         }
         if mutable_module(recv) {
             return self.literal_shape(mutable_ctor(name)?, args);
@@ -517,7 +745,7 @@ impl Compiler {
         }
         let (head, targs) = parts(&rt);
         if self.classes.contains_key(head) {
-            return self.member_shape(&method_sub_name(head, name));
+            return self.member_result(&rt, name, args);
         }
         if let Some(t) = self.scalar_shape(&rt, name, args) {
             return Some(t);
@@ -675,8 +903,7 @@ impl Compiler {
 
     /// The function `f` of `iterate(seed)(f)` with its parameter typed.
     pub(super) fn typed_step(&self, seed: &Expr, f: &Expr) -> Expr {
-        let seed = self.shape(seed).filter(|_| !self.widening_type_args);
-        let ty = seed.map(|t| format!("{t}=>{t}"));
+        let ty = self.shape(seed).map(|t| format!("{t}=>{t}"));
         typed_literal(f, ty.as_deref())
     }
 
@@ -859,12 +1086,51 @@ impl Compiler {
         self.push_shapes(params);
         let shape = self.block_shape(&f.body);
         self.body_params.borrow_mut().clear();
-        // A type parameter of the `def` means nothing to its callers.
-        let open = |t: &String| type_words(t).iter().any(|w| f.type_params.contains(w));
-        if let Some(t) = shape.filter(|t| t != NOTHING && !open(t)) {
+        if let Some(t) = shape.filter(|t| t != NOTHING) {
             self.inferred_ret.insert(key, t);
         }
     }
+}
+
+/// The collection type `ty` seen as the more general one `wanted` names: a
+/// `List[Int]` is a `Seq[Int]`.
+fn seen_as(ty: &str, wanted: &str) -> String {
+    const GENERAL: &[&str] = &["Seq", "IndexedSeq", "Iterable", "IterableOnce"];
+    let (general, (head, elems)) = (parts(wanted).0, parts(ty));
+    if GENERAL.contains(&general) && SEQUENCES.contains(&head) {
+        return format!("{general}[{}]", elems.join(","));
+    }
+    ty.to_string()
+}
+
+/// `args` with the named ones at the positions of the parameters `names`.
+/// `None` when a parameter before the last one named is left to its default.
+fn in_order<'a>(names: &[String], args: &'a [Expr]) -> Option<Cow<'a, [Expr]>> {
+    let named = |a: &Expr| matches!(a, Expr::NamedArg { .. });
+    if !args.iter().any(named) {
+        return Some(Cow::Borrowed(args));
+    }
+    let ordered = (0..args.len()).map(|i| match &args[i] {
+        a if !named(a) => Some(a.clone()),
+        _ => args.iter().find_map(|a| match a {
+            Expr::NamedArg { name, value } if names.get(i) == Some(name) => Some((**value).clone()),
+            _ => None,
+        }),
+    });
+    ordered.collect::<Option<Vec<_>>>().map(Cow::Owned)
+}
+
+/// Whether `ty` mentions one of the type parameters `vars`.
+fn is_open(ty: &str, vars: &[String]) -> bool {
+    type_words(ty).iter().any(|w| vars.contains(w))
+}
+
+/// `ty` with `subst` applied, when that leaves none of `vars` in it.
+fn closed(ty: &str, vars: &[String], subst: &[(String, String)]) -> Option<String> {
+    let bound = type_words(ty)
+        .iter()
+        .all(|w| !vars.contains(w) || subst.iter().any(|(v, _)| v == w));
+    bound.then(|| normalize_type(&substitute_type(ty, subst)))
 }
 
 /// `params` as a literal of `arity` parameters takes them: `(a, b) => …` over

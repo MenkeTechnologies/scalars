@@ -1351,12 +1351,6 @@ reported as parse/compile errors, never silently mis-run.
   inside `( )` is not a region, so a fewer-braces argument written inside an
   argument list (`println(wrap("b"):` with the block below) does not parse. (A singleton object's `lazy val` is a memoizing method, initialized on
   its first read.)
-- **Widening gaps.** An `Int` constant in range narrows to a declared `Char`
-  (`val c: Char = 66` is `B`; it printed `66`), and a `Char` argument to an
-  `Integer`/`Long` static (`Integer.toBinaryString('a')`) is its code. A `Char` widens to `Double`/`Float` but not to a declared
-  `Int`/`Long` (`val i: Int = 'c'` is `c`, not `99`), and a function type's
-  result does not widen (`val f: Int => Double = x => x * 2` answers `6` for
-  `f(3)`, not `6.0`).
 - **A wildcard `import` binds only the members this frontend actually provides
   for that package.** `import scala.math._` binds `sqrt`, `Pi` and the rest of
   `scala.math`; `import scala.collection.mutable._` binds the collection
@@ -2153,32 +2147,31 @@ reported as parse/compile errors, never silently mis-run.
   Int) = x * 2` wraps at its call site). It decides widths only, and answers
   nothing rather than guess.
 
-  What still goes unwrapped, as the 64-bit value:
+  The type arguments of a generic call come from the clause written
+  (`ident[Long](x)`), or from the arguments (`solve` in the same file): each
+  parameter's declared type is unified with its argument's, left to right, so
+  in `cell.update(_ + 1)` on a `Cell[Int]` the function is an `Int => Int`. An
+  inherited member is read with the arguments its class gives the supertype
+  (`object Sum extends Monoid[Int]`).
 
-  - A function passed to a member of a generic class of the program (`class
-    Cell[A](var v: A) { def update(f: A => A) = … }`, `Cell(2147483647)
-    .update(_ + 1)`).
-  - Results of calls in a program that applies anything but a collection literal
-    to type arguments naming another numeric type (`Option[Long](1)`,
-    `xs.foldLeft[Long](0)(f)`) or an alias. There the `1` is a `Long`, the call
-    does not keep those arguments, and a wrap on the strength of the `1` would
-    destroy a right answer. So `Program::widening_type_args` stops the type of
-    EVERY call in the program being followed; the rules above this list still
-    apply, and two of them wrap where Scala does not: a fold's seed
-    (`List(1).foldLeft[Long](2147483647)(_ + _)`) and a `map`'s result
-    (`xs.map[Long](x => 2147483647).map(_ + 1)`). Keeping the arguments on the
-    call would close both and remove the restriction.
+  An expected type travels the other way (`src/expected.rs`): the type an
+  ascription, a written type argument or a declared result names is pushed into
+  the branches, lambda results, tuple and collection elements and `Some`/
+  `Right`/… contents that produce the value. `Option[Long](1)` holds a `Long`,
+  `List[Double](1, 2)` two `Double`s and `if (c) 1 else 2L` under `Any` keeps
+  two boxes. Where NO type is expected, `src/compiler/harmonize.rs` brings the
+  `Int` constants among the branches, or among the elements of a collection, to
+  the numeric type the others have: `List(1, 2.5)` is `List(1.0, 2.5)`.
 
-  An ascribed literal wraps at the literal's own width: `(2147483647: Long) + 1`
-  is `-2147483648`, where Scala's is `2147483648`.
+  What still goes unwrapped, as the 64-bit value, is arithmetic on a call whose
+  type arguments neither clause nor arguments settle: two arguments of different
+  types for one parameter (Scala takes their union), a parameter bound only by
+  the EXPECTED type (`val f: Int => Int = compose(g, h)`), a higher-kinded one
+  (`F[A]`), and a library member `shape.rs` has no rule for.
 
   A member that declares no result takes the numeric one of the member it
   overrides, so `def area = s * s` or `val area = s * s` beside `def area:
   Double` answers a `Double`.
-
-  Nearby and open: an `Int` stored where a `Double` element is expected stays an
-  integer (`List[Double](1, 2).map(_ / 4)` is `List(0, 0)`, Scala's is
-  `List(0.25, 0.5)`).
 - **The `%x`/`%X`/`%o` format conversions take their width from the static type
   only where the compiler can prove it.** Java writes the two's-complement bit
   pattern at the width of the operand's boxed type — `Byte` 8 bits, `Short` 16,
@@ -2199,9 +2192,10 @@ reported as parse/compile errors, never silently mis-run.
   type, not a type the checker would infer.** `val`/`var`, parameters,
   constructor fields, a `def`'s result, field assignments and `copy` arguments
   convert an `Int`
-  (or `Long`/`Char`) to `Double` as Scala does. Two expected types are not
-  seen: a function type's result (`val f: Int => Double = x => x; f(2)` is `2`
-  here, `2.0` in Scala), and a `return` from inside a LAMBDA in a `def` declared
+  (or `Long`/`Char`) to `Double` as Scala does, and so do a function type's
+  result, written type arguments, and what is stored in a collection or array of
+  `Double`s (`buf += 1`, `m("a") = 1`) whose type is known. One expected type is
+  not seen: a `return` from inside a LAMBDA in a `def` declared
   `Double` (the lambda is compiled apart from the `def`, so the value is returned
   unconverted: `def g(xs: List[Int]): Double = { xs.foreach(x => if (x > 1)
   return x); 0 }` answers `5` for `List(1, 5)` where Scala answers `5.0`). A

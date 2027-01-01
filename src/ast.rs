@@ -53,10 +53,6 @@ pub struct Program {
     /// namespace with the entry object's helpers but belong to the synthetic
     /// package object, so `this` inside one is not the entry.
     pub top_level_defs: HashSet<String>,
-    /// Whether some call's written type arguments make an argument wider than
-    /// it reads: in `Option[Long](1)` the `1` is a `Long`. The call does not
-    /// keep them, so the type of no call's result is then taken as proven.
-    pub widening_type_args: bool,
     /// The statements of the entry point.
     pub main: Vec<Stmt>,
     /// User-defined methods (every `def` other than `main`), hoisted to a flat
@@ -147,6 +143,9 @@ pub struct Program {
     /// The types a template's self-type clause (`this: T with U =>`) names, by
     /// template.
     pub self_types: HashMap<String, Vec<String>>,
+    /// The supertypes each type is declared with that have type arguments
+    /// (`extends Cell[Long]`), by the type's name.
+    pub parent_types: HashMap<String, Vec<String>>,
     /// `self =>` — the alias a type's body gives `this`, by the type's name.
     pub self_aliases: HashMap<String, String>,
     /// The enclosing types, outermost first, of each function hoisted out of an

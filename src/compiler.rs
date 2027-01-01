@@ -15,11 +15,14 @@
 //! Scala's evaluate-the-range-once semantics.
 
 use crate::ast::*;
+use crate::expected::{expect, expect_elements, is_wide, is_wrapper, library_args};
 use crate::lexer::CONTEXT_ARROW;
 use fusevm::{Chunk, ChunkBuilder, Op, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 
+mod harmonize;
 mod shape;
+pub(crate) use shape::{function_parts, parts};
 
 /// The desugar target a `rust { ... }` block lowers to (see [`crate::rust_ffi`]).
 const RUST_COMPILE: &str = "__rust_compile";
@@ -190,12 +193,14 @@ struct Compiler {
     /// keys of [`Self::func_ret_ty`] (see [`Compiler::infer_results`]).
     inferred_ret: HashMap<String, String>,
     /// See the same-named field of [`Program`].
-    widening_type_args: bool,
+    parent_types: HashMap<String, Vec<String>>,
     /// The conversion to the declared return type of the body being lowered
     /// (`SF64` for `: Double`, `SF32` for `: Float`), applied to every value it
     /// returns: `def f(): Double = 3` answers `3.0`. `None` outside a `def` and
     /// in a lambda, which declares no return type.
     ret_conv: Option<Conv>,
+    /// The declared return type of the `def` whose body is being compiled.
+    ret_ty: Option<String>,
     /// The packages a WILDCARD `import` opened — see
     /// [`Compiler::imported_wildcard`].
     wildcards: Vec<Vec<String>>,
@@ -1193,8 +1198,9 @@ fn compile_inner(prog: &Program, debug: bool) -> Result<Chunk, String> {
             .chain(member_ret_ty)
             .collect(),
         inferred_ret: HashMap::new(),
-        widening_type_args: prog.widening_type_args,
+        parent_types: prog.parent_types.clone(),
         ret_conv: None,
+        ret_ty: None,
         func_type_params: prog
             .functions
             .iter()
@@ -1623,9 +1629,12 @@ impl Compiler {
                 // reach the declared type. Rewritten before lowering, so what
                 // is compiled is an ordinary call.
                 let converted_init = init.as_ref().and_then(|e| self.converted(e, ty.as_deref()));
-                let init = &match converted_init {
-                    Some(c) => Some(c),
-                    None => init.as_ref().map(|e| typed_literal(e, ty.as_deref())),
+                let init = &match (converted_init, ty) {
+                    (Some(c), _) => Some(c),
+                    (None, Some(_)) => init.as_ref().map(|e| typed_literal(e, ty.as_deref())),
+                    (None, None) => init
+                        .as_ref()
+                        .map(|e| self.harmonized(e).unwrap_or_else(|| e.clone())),
                 };
                 // `lazy val x = e` — the initializer becomes a zero-argument
                 // thunk parked in a cell, and every read of `x` forces it once
@@ -2188,13 +2197,22 @@ impl Compiler {
             Expr::Println { newline, arg } => {
                 self.println(*newline, arg.as_deref())?;
             }
-            Expr::Call { name, args, line } => self.call(name, args, *line)?,
+            Expr::Call { name, args, line } => {
+                let harmonized = match args.as_slice() {
+                    [arg] if is_wrapper(name) => self.harmonized(arg).map(|a| vec![a]),
+                    _ => None,
+                };
+                self.call(name, harmonized.as_ref().unwrap_or(args), *line)?
+            }
             Expr::Method {
                 recv,
                 name,
                 args,
                 line,
-            } => self.method(recv, name, args, *line)?,
+            } => {
+                let harmonized = self.harmonized(recv);
+                self.method(harmonized.as_ref().unwrap_or(recv), name, args, *line)?
+            }
             Expr::CompoundAssign {
                 target,
                 op,
@@ -2287,7 +2305,7 @@ impl Compiler {
             }
             Expr::Tuple(elems) => {
                 for el in elems {
-                    self.expr(el)?;
+                    self.open_expr(el)?;
                 }
                 self.b.emit(
                     Op::CallBuiltin(crate::host::MAKE_TUPLE, elems.len() as u8),
@@ -2297,7 +2315,13 @@ impl Compiler {
             Expr::Collection { ctor, elems, .. } if ctor == REF_CAPTURE => {
                 self.ref_capture(elems)?
             }
-            Expr::Collection { ctor, elems, .. } => self.collection(ctor, elems)?,
+            Expr::Collection { ctor, elems, targs } => {
+                let harmonized = match targs.is_empty() {
+                    true => self.harmonized_elements(elems),
+                    false => None,
+                };
+                self.collection(ctor, harmonized.as_deref().unwrap_or(elems))?
+            }
         }
         Ok(())
     }
@@ -2531,9 +2555,9 @@ impl Compiler {
     /// result, and end with a `ReturnValue`.
     fn emit_closure(&mut self, pc: PendingClosure) -> Result<(), String> {
         // A lambda declares no return type, whatever `def` it was written in.
-        let saved_ret = self.ret_conv.take();
+        let saved_ret = (self.ret_conv.take(), self.ret_ty.take());
         let r = self.emit_closure_body(pc);
-        self.ret_conv = saved_ret;
+        (self.ret_conv, self.ret_ty) = saved_ret;
         r
     }
 
@@ -2621,7 +2645,7 @@ impl Compiler {
         self.push_unwind(UnwindKind::Lambda);
         let saved_lambda = self.in_lambda;
         self.in_lambda = true;
-        self.expr(&pc.body)?;
+        self.open_expr(&pc.body)?;
         self.in_lambda = saved_lambda;
         self.pop_unwind_to(self.b.current_pos());
         self.b.emit(Op::ReturnValue, 0);
@@ -3743,14 +3767,7 @@ impl Compiler {
             }
             if self.class_defines_method(&cname, name) {
                 if let Some(n) = self.method_value_arity(&cname, name) {
-                    let params: Vec<String> = (0..n).map(|i| format!("$eta{i}")).collect();
-                    let args = params.iter().cloned().map(Expr::Var).collect();
-                    let call = Expr::Call {
-                        name: name.to_string(),
-                        args,
-                        line: 0,
-                    };
-                    return self.lambda(&params, &call, false);
+                    return self.method_as_function(name, n);
                 }
                 // Virtual: a subtype may override this member, so the receiver's
                 // runtime tag decides (the single-implementation case collapses
@@ -3780,6 +3797,9 @@ impl Compiler {
                     return Ok(());
                 }
                 if meta.methods.contains(name) {
+                    if let Some(n) = self.method_value_arity(&obj, name) {
+                        return self.method_as_function(name, n);
+                    }
                     let sub = self.sub_name(&obj, name, 0)?;
                     let nidx = self.b.add_name(&sub);
                     self.b.emit(Op::Call(nidx, 0), 0);
@@ -3921,6 +3941,17 @@ impl Compiler {
         Ok(())
     }
 
+    /// The sibling method `name` used as a value: `(a, b) => name(a, b)`.
+    fn method_as_function(&mut self, name: &str, arity: usize) -> Result<(), String> {
+        let params: Vec<String> = (0..arity).map(|i| format!("$eta{i}")).collect();
+        let call = Expr::Call {
+            name: name.to_string(),
+            args: params.iter().cloned().map(Expr::Var).collect(),
+            line: 0,
+        };
+        self.lambda(&params, &call, false)
+    }
+
     /// `e` with an implicit conversion applied, when one is needed to reach the
     /// declared type `to`.
     ///
@@ -4007,30 +4038,10 @@ impl Compiler {
     fn numeric_widened(&self, e: &Expr, to: &str) -> Option<Expr> {
         let to = to.trim();
         match e {
-            Expr::Lambda {
-                params,
-                body,
-                partial,
-            } => {
-                let result = to.split_once("=>").map(|(_, r)| r.trim())?;
-                if !matches!(result, "Double" | "Float") {
-                    return None;
-                }
-                let widen = if result == "Double" {
-                    "toDouble"
-                } else {
-                    "toFloat"
-                };
-                Some(Expr::Lambda {
-                    params: params.clone(),
-                    body: Box::new(Expr::Method {
-                        recv: body.clone(),
-                        name: widen.to_string(),
-                        args: Vec::new(),
-                        line: 0,
-                    }),
-                    partial: *partial,
-                })
+            Expr::Lambda { .. } => {
+                let (_, result) = function_parts(to)?;
+                let literal = expect(e.clone(), to);
+                is_wide(result).then(|| typed_literal(&literal, Some(to)))
             }
             Expr::Collection { ctor, elems, targs } if SEQ_CTORS.contains(&ctor.as_str()) => {
                 let elem = type_arg_of(to).filter(|t| matches!(t.as_str(), "Int" | "Long"))?;
@@ -4953,6 +4964,14 @@ impl Compiler {
         Ok(())
     }
 
+    /// The type of `this` in the body being compiled.
+    fn enclosing_type(&self) -> Option<String> {
+        match (&self.current_class, &self.current_object) {
+            (Some((c, _)), _) => Some(self.self_type(c)),
+            (None, object) => object.clone(),
+        }
+    }
+
     /// Whether an instance of `cname` responds to `method` — declared by the
     /// class/trait itself or inherited from its linearization.
     fn class_defines_method(&self, cname: &str, method: &str) -> bool {
@@ -4965,9 +4984,9 @@ impl Compiler {
     /// when it names a method taking one explicit clause (`xs.foreach(remove)`);
     /// `None` when the bare name is a call.
     fn method_value_arity(&self, cname: &str, name: &str) -> Option<usize> {
-        let meta = self.classes.get(cname)?;
-        let (params, sig, captured) = std::iter::once(cname)
-            .chain(meta.supers.iter().map(String::as_str))
+        let (params, sig, captured) = self
+            .owners(cname)?
+            .into_iter()
             .find_map(|o| self.func_sig.get(&method_sub_name(o, name)))?;
         let explicit = sig.iter().filter(|s| !s.implicit_clause);
         let one_clause = sig
@@ -5197,7 +5216,8 @@ impl Compiler {
         self.b.emit(Op::CallBuiltin(crate::host::IS_GROWABLE, 1), 0);
         let to_arith = self.b.emit(Op::JumpIfFalse(0), 0);
         // Growable: `recv.+=(value)` mutates and answers the receiver.
-        self.expr(value)?;
+        let stored = place.and_then(|p| self.stored(p, method, std::slice::from_ref(value)));
+        self.expr(stored.as_ref().map_or(value, |s| &s[0]))?;
         let nc = self.b.add_constant(Value::str(method.to_string()));
         self.b.emit(Op::LoadConst(nc), 0);
         self.b.emit(Op::CallBuiltin(crate::host::SMETHOD, 3), 0);
@@ -5384,12 +5404,10 @@ impl Compiler {
         if self.vals.get(name) == Some(&true) {
             if matches!(op, AssignOp::Add | AssignOp::Sub) {
                 let m = if op == AssignOp::Add { "+=" } else { "-=" };
-                self.emit_smethod(
-                    &Expr::Var(name.to_string()),
-                    m,
-                    std::slice::from_ref(value),
-                    line,
-                )?;
+                let recv = Expr::Var(name.to_string());
+                let stored = self.stored(&recv, m, std::slice::from_ref(value));
+                let args = stored.as_deref().unwrap_or(std::slice::from_ref(value));
+                self.emit_smethod(&recv, m, args, line)?;
                 // Statically the member half, with no arithmetic branch to
                 // merge with: the call's own result is the value.
                 self.assign_result_is_stack_top();
@@ -5696,7 +5714,14 @@ impl Compiler {
             self.b.emit(Op::CallBuiltin(crate::host::IS_GROWABLE, 1), 0);
             let to_arith = self.b.emit(Op::JumpIfFalse(0), 0);
             // Growable: the member call mutates in place, so no write-back.
-            self.expr(value)?;
+            let held = Expr::Method {
+                recv: Box::new(recv.clone()),
+                name: field.to_string(),
+                args: Vec::new(),
+                line,
+            };
+            let stored = self.stored(&held, method, std::slice::from_ref(value));
+            self.expr(stored.as_ref().map_or(value, |s| &s[0]))?;
             let mc = self.b.add_constant(Value::str(method.to_string()));
             self.b.emit(Op::LoadConst(mc), line);
             self.b.emit(Op::CallBuiltin(crate::host::SMETHOD, 3), line);
@@ -6093,11 +6118,12 @@ impl Compiler {
             let rest = &args[fixed..];
             let packed = match spread_operand(rest) {
                 Some(e) => e,
-                None => Expr::Collection {
-                    targs: Vec::new(),
-                    ctor: "ArraySeq".to_string(),
-                    elems: rest.to_vec(),
-                },
+                None => {
+                    let declared = self.class_param_tys.get(name).and_then(|t| t.last());
+                    let own = self.class_tparams.get(name).map_or(&[][..], Vec::as_slice);
+                    let ty = declared.and_then(Option::as_deref);
+                    repeated(rest.to_vec(), ty, own)
+                }
             };
             let mut out = args[..fixed].to_vec();
             out.push(packed);
@@ -7046,9 +7072,105 @@ impl Compiler {
         if name != crate::parser::TYPE_APPLY {
             return None;
         }
+        if let Some(class) = self.constructed_class(call) {
+            return Some(format!("{class}[{targs}]"));
+        }
         let (key, _) = self.typed_callee(call, *line)?;
         let subst = self.written_type_args(&key, targs)?;
         Some(substitute_type(self.func_ret_ty.get(&key)?, &subst))
+    }
+
+    /// `P(1)("t")` / `new P(1)("t")` — a construction of a class whose primary
+    /// constructor has several parameter lists: the later list is not an
+    /// `apply` on the instance but the rest of the constructor call. Named, so
+    /// that a first list short of its defaults stays aligned.
+    fn constructed_with(&self, recv: &Expr, name: &str, later: &[Expr]) -> Option<Expr> {
+        if name != "apply" {
+            return None;
+        }
+        let mut joined = recv.clone();
+        match &mut joined {
+            Expr::Call { name, args, .. } if name == crate::parser::TYPE_APPLY => {
+                args[0] = self.constructed_with(&args[0], "apply", later)?;
+            }
+            Expr::Call { name, args, .. } | Expr::New { name, args, .. } => {
+                let first = *self.first_lists.get(name)?;
+                let fields = self.classes.get(name)?.field_names.get(first..)?;
+                args.extend(fields.iter().zip(later).map(|(f, a)| match a {
+                    Expr::NamedArg { .. } => a.clone(),
+                    _ => Expr::NamedArg {
+                        name: f.clone(),
+                        value: Box::new(a.clone()),
+                    },
+                }));
+            }
+            _ => return None,
+        }
+        Some(joined)
+    }
+
+    /// The class of the program that `call` constructs an instance of.
+    fn constructed_class<'a>(&self, call: &'a Expr) -> Option<&'a str> {
+        let (Expr::New { name, .. } | Expr::Call { name, .. }) = call else {
+            return None;
+        };
+        let meta = self.classes.get(name)?;
+        (meta.is_case || matches!(call, Expr::New { .. }) || !self.func_sig.contains_key(name))
+            .then_some(name)
+    }
+
+    /// `call` with each argument typed as its parameter is under the type
+    /// arguments written: the `1` of `id[Long](1)` is a `Long`.
+    fn typed_arguments(&self, call: &Expr, targs: &str, line: u32) -> Expr {
+        let mut call = call.clone();
+        let mut names: &[String] = &[];
+        let types: Vec<Option<String>> = if let Some(class) = self.constructed_class(&call) {
+            names = self.classes.get(class).map_or(names, |m| &m.field_names);
+            let tparams = self.class_tparams.get(class).cloned().unwrap_or_default();
+            let targs = split_type_args(targs).into_iter().map(str::to_string);
+            let subst: Vec<_> = tparams.into_iter().zip(targs).collect();
+            let declared = self.class_param_tys.get(class).into_iter().flatten();
+            declared
+                .map(|t| t.as_deref().map(|t| substitute_type(t, &subst)))
+                .collect()
+        } else if let Some((key, _)) = self.typed_callee(&call, line) {
+            let subst = self.written_type_args(&key, targs).unwrap_or_default();
+            let (params, sig, _) = &self.func_sig[&key];
+            names = params;
+            sig.iter()
+                .map(|p| p.ty.as_deref().map(|t| substitute_type(t, &subst)))
+                .collect()
+        } else {
+            if let Expr::Method {
+                recv, name, args, ..
+            } = &mut call
+            {
+                let known = self.static_type_name(recv);
+                if known.is_some_and(|t| !self.classes.contains_key(&base_type(&t))) {
+                    let targs: Vec<String> = split_type_args(targs)
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect();
+                    *args = library_args(name, &targs, std::mem::take(args));
+                }
+            }
+            return call;
+        };
+        if let Expr::New { args, .. } | Expr::Call { args, .. } | Expr::Method { args, .. } =
+            &mut call
+        {
+            for (i, arg) in args.iter_mut().enumerate() {
+                let at = match arg {
+                    Expr::NamedArg { name, .. } => names.iter().position(|n| n == name),
+                    _ => Some(i),
+                };
+                if let Some(Some(ty)) = at.and_then(|at| types.get(at)) {
+                    let e = expect(std::mem::replace(arg, Expr::Null), ty);
+                    *arg = typed_literal(&e, Some(ty));
+                }
+            }
+        }
+        call
     }
 
     /// `call` with its implicit clause filled by the instances its written type
@@ -7116,11 +7238,11 @@ impl Compiler {
                     };
                     self.converted(a, to).unwrap_or_else(|| match &p.ty {
                         Some(ty) if matches!(a, Expr::Lambda { .. }) && !p.by_name => {
-                            let subst = match self.widening_type_args {
-                                true => Vec::new(),
-                                false => self.infer_type_args(name, args),
-                            };
-                            typed_literal(a, Some(&substitute_type(ty, &subst)))
+                            let own = self.func_type_params.get(name);
+                            let params = sig.iter().map(|p| p.ty.clone());
+                            let subst = own.and_then(|own| self.solve(own, params, args));
+                            let ty = substitute_type(ty, &subst.unwrap_or_default());
+                            typed_literal(a, Some(&ty))
                         }
                         _ => a.clone(),
                     })
@@ -7197,11 +7319,10 @@ impl Compiler {
                 // as the sole argument in that position.
                 match spread_operand(&rest) {
                     Some(e) => e,
-                    None => Expr::Collection {
-                        targs: Vec::new(),
-                        ctor: "ArraySeq".to_string(),
-                        elems: rest,
-                    },
+                    None => {
+                        let own = self.func_type_params.get(name);
+                        repeated(rest, p.ty.as_deref(), own.map_or(&[][..], Vec::as_slice))
+                    }
                 }
             } else {
                 let written = slots[i].take();
@@ -7586,30 +7707,8 @@ impl Compiler {
         if let Some((bulk, spread)) = self.library_spread(name, args) {
             return self.method(recv, bulk, &spread, line);
         }
-        // `P(1)("t")` / `new P(1)("t")` — a construction of a class whose
-        // primary constructor has several parameter lists: the later list is
-        // not an `apply` on the instance but the rest of the constructor call.
-        // Named, so that a first list short of its defaults stays aligned.
-        if let (Expr::Call { name: cls, .. } | Expr::New { name: cls, .. }, "apply") = (recv, name)
-        {
-            let second: Option<Vec<Expr>> = self.first_lists.get(cls).and_then(|&first| {
-                let fields = self.classes.get(cls)?.field_names.get(first..)?;
-                let named = fields.iter().zip(args).map(|(f, a)| match a {
-                    Expr::NamedArg { .. } => a.clone(),
-                    _ => Expr::NamedArg {
-                        name: f.clone(),
-                        value: Box::new(a.clone()),
-                    },
-                });
-                Some(named.collect())
-            });
-            if let Some(second) = second {
-                let mut joined = recv.clone();
-                if let Expr::Call { args, .. } | Expr::New { args, .. } = &mut joined {
-                    args.extend(second);
-                }
-                return self.expr(&joined);
-            }
+        if let Some(joined) = self.constructed_with(recv, name, args) {
+            return self.expr(&joined);
         }
         // `MathContext.DECIMAL32` / `DECIMAL64` / `DECIMAL128` / `UNLIMITED`.
         let math_ctx = match recv {
@@ -8099,7 +8198,11 @@ impl Compiler {
         // later, out of a queue, with no memory of the call it came from. Saved
         // and restored so `xs.map(x => ys.filter(y => …))` gives each body its
         // own element type instead of the innermost winning both.
-        let typed_args = self.fold_branches(recv, name, args);
+        let typed_args = self.fold_branches(recv, name, args).or_else(|| {
+            let of = self.shape(recv)?;
+            self.member_literals(&of, name, args)
+                .or_else(|| self.stored(recv, name, args))
+        });
         let args = typed_args.as_deref().unwrap_or(args);
         let mut pw = self.lambda_widths(recv, name, args);
         if pw.is_empty() {
@@ -8606,7 +8709,8 @@ impl Compiler {
         // literal its name selects.
         if mutable_module(recv) {
             if let Some(ctor) = mutable_ctor(name) {
-                return self.collection(ctor, args);
+                let harmonized = self.harmonized_elements(args);
+                return self.collection(ctor, harmonized.as_deref().unwrap_or(args));
             }
         }
         // `mutable.ArrayBuffer.empty[Int]` — the factory's empty instance.
@@ -9010,9 +9114,7 @@ impl Compiler {
             self.b.emit(Op::NumEq, line);
             let jf = self.b.emit(Op::JumpIfFalse(0), line);
             self.emit_load(t);
-            if name == "map"
-                && matches!(args, [Expr::Lambda { params, .. }] if params.len() == 1 && params[0] == FOR_IDENTITY)
-            {
+            if name == "map" && matches!(args, [f] if is_for_identity(f)) {
                 end_jumps.push(self.b.emit(Op::Jump(0), line));
                 let next = self.b.current_pos();
                 self.b.patch_jump(jf, next);
@@ -9733,10 +9835,12 @@ impl Compiler {
             })
             .unwrap_or_default();
         let saved_ret = std::mem::replace(&mut self.ret_conv, declared_conv(m.ret_ty.as_deref()));
+        let saved_ret_ty = std::mem::replace(&mut self.ret_ty, m.ret_ty.clone());
         self.current_class = Some((cd.name.clone(), fields));
         self.push_unwind(UnwindKind::Def);
-        self.tail(&m.body)?;
+        self.result(&m.body)?;
         self.ret_conv = saved_ret;
+        self.ret_ty = saved_ret_ty;
         self.pop_unwind_to(self.b.current_pos());
         self.emit_return_unit(0);
         self.current_class = saved_class;
@@ -9823,10 +9927,12 @@ impl Compiler {
         let saved_clauses = self.enter_member_clauses(m, None);
         let saved_obj = self.current_object.take();
         let saved_ret = std::mem::replace(&mut self.ret_conv, declared_conv(m.ret_ty.as_deref()));
+        let saved_ret_ty = std::mem::replace(&mut self.ret_ty, m.ret_ty.clone());
         self.current_object = Some(od.name.clone());
         self.push_unwind(UnwindKind::Def);
-        self.tail(&m.body)?;
+        self.result(&m.body)?;
         self.ret_conv = saved_ret;
+        self.ret_ty = saved_ret_ty;
         self.pop_unwind_to(self.b.current_pos());
         self.emit_return_unit(0);
         self.current_object = saved_obj;
@@ -9837,6 +9943,24 @@ impl Compiler {
         self.lazies = saved_lazies;
         self.widths = saved_widths;
         Ok(())
+    }
+
+    /// Evaluate `e` as a value of type `ty`, which [`crate::expected`] found it
+    /// typed by: a numeric one is converted from a narrower type.
+    fn expr_as(&mut self, e: &Expr, ty: &str, line: u32) -> Result<(), String> {
+        let own = self.shape(e);
+        match (ty, own.as_deref()) {
+            ("Long" | "Double" | "Float", Some(own)) if own == ty => self.expr(e),
+            ("Double" | "Float", _) => {
+                self.expr(e)?;
+                if let Some(conv) = declared_conv(Some(ty)) {
+                    self.emit_conv(&conv, line);
+                }
+                Ok(())
+            }
+            ("Long", Some("Char")) => self.method(e, "toLong", &[], line),
+            _ => self.expr(e),
+        }
     }
 
     /// Lower a named call that is not a user `def` (those are resolved to a
@@ -9920,7 +10044,8 @@ impl Compiler {
         if name == crate::parser::TYPE_APPLY {
             if let [call, Expr::Str(targs)] = args {
                 let filled = self.instance_call(call, targs, line);
-                return self.expr(filled.as_ref().unwrap_or(call));
+                let call = self.typed_arguments(filled.as_ref().unwrap_or(call), targs, line);
+                return self.expr(&call);
             }
         }
         if name == crate::parser::CONTEXT_LITERAL {
@@ -9949,6 +10074,9 @@ impl Compiler {
                 let r = self.expr(f);
                 self.lambda_param_widths = saved;
                 return r;
+            }
+            if let [e, Expr::Str(ty)] = args {
+                return self.expr_as(e, ty, line);
             }
             return self.expr(&args[0]);
         }
@@ -10197,10 +10325,11 @@ impl Compiler {
                     }
                 }
                 let targets = self.method_index.get(name).cloned().unwrap_or_default();
+                let typed = self.member_literals(&self.self_type(&cname), name, args);
                 return self.dispatch_instance_method(
                     &Expr::Var("this".to_string()),
                     name,
-                    args,
+                    typed.as_deref().unwrap_or(args),
                     &targets,
                     line,
                 );
@@ -10228,7 +10357,8 @@ impl Compiler {
                         return r;
                     }
                 }
-                for a in args {
+                let typed = self.member_literals(&obj, name, args);
+                for a in typed.as_deref().unwrap_or(args) {
                     self.expr(a)?;
                 }
                 let sub = self.sub_name(&obj, name, args.len())?;
@@ -10703,9 +10833,11 @@ impl Compiler {
         self.push_implicit_params(&f.params, &f.sig, f.captured);
 
         let saved_ret = std::mem::replace(&mut self.ret_conv, declared_conv(f.ret_ty.as_deref()));
+        let saved_ret_ty = std::mem::replace(&mut self.ret_ty, f.ret_ty.clone());
         self.push_unwind(UnwindKind::Def);
-        self.tail(&f.body)?;
+        self.result(&f.body)?;
         self.ret_conv = saved_ret;
+        self.ret_ty = saved_ret_ty;
         self.pop_unwind_to(self.b.current_pos());
         // A body that returned on every path never reaches here; one that fell
         // through (e.g. ends in a loop) returns `Unit`.
@@ -10752,6 +10884,15 @@ impl Compiler {
             .nest(clause.filter_map(|(p, s)| Some((p.clone(), s.ty.clone()?))));
     }
 
+    /// The body of a `def`, whose last statement is its result.
+    fn result(&mut self, body: &[Stmt]) -> Result<(), String> {
+        let harmonized = match self.ret_ty {
+            Some(_) => None,
+            None => self.harmonized_block(body),
+        };
+        self.tail(harmonized.as_deref().unwrap_or(body))
+    }
+
     /// Compile a statement list in tail position: every leading statement is a
     /// side effect, and the final one's value becomes the function result. An
     /// `if`/`else` in tail position returns from each branch (so `def f = if (c)
@@ -10785,7 +10926,11 @@ impl Compiler {
             // a `try`/lambda inside it), in which case the check drops the
             // garbage value and dispatches instead.
             StmtKind::Expr(e) => {
-                self.expr(e)?;
+                let ty = self.ret_ty.as_deref();
+                let result = self
+                    .converted(e, ty)
+                    .unwrap_or_else(|| typed_literal(e, ty));
+                self.expr(&result)?;
                 self.unwind_check_dropping(1);
                 self.emit_ret_conv(s.line);
                 self.b.emit(Op::ReturnValue, s.line);
@@ -11104,17 +11249,26 @@ impl Compiler {
         }
     }
 
-    /// The answer `work` gives for `e`, worked out once per link of the receiver
-    /// chain `e` heads (`a.b.c`, `a + b + c`). The width, type and class of a
-    /// link each ask several questions of the link before it, so an unmemoized
-    /// walk multiplies with every link.
+    /// The answer `work` gives for `e`, worked out once per expression `e` is
+    /// built from: the receivers, operands, arguments and elements read in the
+    /// same scope as `e`. The width, type and class of each ask several
+    /// questions of those inside it, so an unmemoized walk multiplies with
+    /// every level.
     fn on_chain<T: Clone>(
         &self,
         e: &Expr,
         slot: fn(&mut Link) -> &mut Option<T>,
         work: impl FnOnce() -> T,
     ) -> T {
-        if !matches!(e, Expr::Method { .. } | Expr::Binary { .. }) {
+        if !matches!(
+            e,
+            Expr::Method { .. }
+                | Expr::Binary { .. }
+                | Expr::Call { .. }
+                | Expr::New { .. }
+                | Expr::Collection { .. }
+                | Expr::Tuple(_)
+        ) {
             return work();
         }
         let key = std::ptr::from_ref(e);
@@ -11127,14 +11281,21 @@ impl Compiler {
         // so its address names it for as long as its entry is here.
         let mut owned = Vec::new();
         if !self.links.borrow().contains_key(&key) {
-            let mut at = e;
-            loop {
+            let mut inside = vec![e];
+            while let Some(at) = inside.pop() {
                 owned.push(std::ptr::from_ref(at));
-                at = match at {
-                    Expr::Method { recv, .. } => recv,
-                    Expr::Binary { lhs, .. } => lhs,
-                    _ => break,
-                };
+                match at {
+                    Expr::Method { recv, args, .. } => {
+                        inside.push(recv);
+                        inside.extend(args);
+                    }
+                    Expr::Binary { lhs, rhs, .. } => inside.extend([&**lhs, rhs]),
+                    Expr::Call { args, .. }
+                    | Expr::New { args, .. }
+                    | Expr::Collection { elems: args, .. }
+                    | Expr::Tuple(args) => inside.extend(args),
+                    _ => {}
+                }
             }
             let mut links = self.links.borrow_mut();
             links.extend(owned.iter().map(|&l| (l, Link::default())));
@@ -11276,6 +11437,13 @@ impl Compiler {
                 }
                 return None;
             }
+            if let Expr::Match { scrut, arms } = e {
+                let arms = self.widened_arms(arms, self.shape(scrut).as_deref(), to)?;
+                return Some(Expr::Match {
+                    scrut: scrut.clone(),
+                    arms,
+                });
+            }
             return self.any_box(e).map(|_| widen(e));
         }
         // `xs.map(x => body)` reaching `C[Any]`: the BODY is what is widened, so
@@ -11358,39 +11526,14 @@ impl Compiler {
                 })
                 .collect(),
             (_, [t]) if is_any_type(t) => {
-                // Scala 3 HARMONIZES a list of numeric literals to the widest of
-                // them before the expected type is consulted: `Vector(1, 2L)` is
-                // a `Vector[Long]` even where a `Seq[Any]` is expected, so its
-                // `1` is a `java.lang.Long`. A non-literal element turns that off.
-                let int_lit = |x: &Expr| match x {
-                    Expr::Int(_) => true,
-                    Expr::Unary { op: UnOp::Neg, rhs } => matches!(**rhs, Expr::Int(_)),
-                    _ => false,
-                };
-                let long_lit = |x: &Expr| match x {
-                    Expr::Long(_) => true,
-                    Expr::Unary { op: UnOp::Neg, rhs } => matches!(**rhs, Expr::Long(_)),
-                    _ => false,
-                };
-                let harmonize = elems.iter().all(|x| int_lit(x) || long_lit(x))
-                    && elems.iter().any(long_lit)
-                    && elems.iter().any(int_lit);
+                // The literals of `Vector(1, 2L)` are harmonized even where a
+                // `Seq[Any]` is expected: its `1` is a `java.lang.Long`.
+                let harmonized = self.harmonized_elements(elems);
+                let elems = harmonized.as_deref().unwrap_or(elems).iter();
                 elems
-                    .iter()
-                    .map(|x| {
-                        if harmonize && int_lit(x) {
-                            let as_long = Expr::Method {
-                                recv: Box::new(x.clone()),
-                                name: "toLong".to_string(),
-                                args: Vec::new(),
-                                line: 0,
-                            };
-                            widen(&as_long)
-                        } else if self.any_box(x).is_some() {
-                            widen(x)
-                        } else {
-                            x.clone()
-                        }
+                    .map(|x| match self.any_box(x) {
+                        Some(_) => widen(x),
+                        None => x.clone(),
                     })
                     .collect()
             }
@@ -11401,6 +11544,37 @@ impl Compiler {
             ctor: ctor.clone(),
             elems,
         })
+    }
+
+    /// The arms of a `match` on a scrutinee of type `scrut`, each widened to
+    /// `to`. `None` when no arm is.
+    fn widened_arms(
+        &self,
+        arms: &[MatchArm],
+        scrut: Option<&str>,
+        to: &str,
+    ) -> Option<Vec<MatchArm>> {
+        let widened: Vec<Option<Expr>> = arms
+            .iter()
+            .map(|arm| {
+                let mark = self.body_params.borrow().len();
+                self.push_shapes(self.binder_shapes(&arm.pat, scrut));
+                let body = self.widened(&Expr::Block(arm.body.clone()), to);
+                self.body_params.borrow_mut().truncate(mark);
+                body
+            })
+            .collect();
+        if widened.iter().all(Option::is_none) {
+            return None;
+        }
+        let arms = arms.iter().zip(widened).map(|(arm, body)| match body {
+            Some(Expr::Block(body)) => MatchArm {
+                body,
+                ..arm.clone()
+            },
+            _ => arm.clone(),
+        });
+        Some(arms.collect())
     }
 
     /// The boxed integral class a `java.util.Formatter` argument would carry,
@@ -11421,8 +11595,8 @@ impl Compiler {
             .iter()
             .map(|f| {
                 let shape = self
-                    .component_type(cls, f)
-                    .or_else(|| self.member_shape(&method_sub_name(cls, f)));
+                    .component_type(&self.self_type(cls), f)
+                    .or_else(|| self.member_shape(cls, f));
                 let typed = self.shape_width(shape);
                 let w = match meta.member_widths.get(f) {
                     Some(&w) if w != NumTy::Unknown => w,
@@ -13592,8 +13766,35 @@ pub(crate) fn substitute_type(ty: &str, subst: &[(String, String)]) -> String {
     out.replace("][", ",")
 }
 
+/// The sequence a repeated parameter declared `ty` (`Int*`) takes `args` as.
+/// Its elements are expected to have the declared type, unless that is one of
+/// the callee's type parameters `vars`.
+fn repeated(args: Vec<Expr>, ty: Option<&str>, vars: &[String]) -> Expr {
+    let elem = ty.map(|t| normalize_type(t.trim().trim_end_matches('*')));
+    let elem = elem.filter(|t| !type_words(t).iter().any(|w| vars.contains(w)));
+    Expr::Collection {
+        ctor: "ArraySeq".to_string(),
+        elems: match &elem {
+            Some(t) => expect_elements(args, &[t]),
+            None => args,
+        },
+        targs: elem.into_iter().collect(),
+    }
+}
+
+/// Whether `f` is the lambda of [`FOR_IDENTITY`], typed or not.
+fn is_for_identity(f: &Expr) -> bool {
+    match f {
+        Expr::Lambda { params, .. } => matches!(params.as_slice(), [p] if p == FOR_IDENTITY),
+        Expr::Call { name, args, .. } if name == crate::parser::TYPED => {
+            args.first().is_some_and(is_for_identity)
+        }
+        _ => false,
+    }
+}
+
 /// The names a type's text mentions.
-fn type_words(ty: &str) -> Vec<String> {
+pub(crate) fn type_words(ty: &str) -> Vec<String> {
     ty.split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|w| !w.is_empty())
         .map(str::to_string)
@@ -13713,7 +13914,7 @@ fn base_type(ty: &str) -> String {
     }
 }
 
-fn normalize_type(ty: &str) -> String {
+pub(crate) fn normalize_type(ty: &str) -> String {
     let ty: String = ty
         .trim_start_matches("=>")
         .chars()

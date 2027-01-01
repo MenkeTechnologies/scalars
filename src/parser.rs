@@ -11,9 +11,14 @@
 //! explicit `;` (see the lexer).
 
 use crate::ast::*;
+use crate::compiler::type_words;
+use crate::expected::{expect, expect_elements, is_numeric, is_wrapper, library_args};
 use crate::export::{Export, Selector};
 use crate::lexer::{Tok, Token, CONTEXT_ARROW};
 use std::collections::{HashMap, HashSet};
+
+/// The names of the numeric types.
+pub(crate) const NUMERIC: [&str; 7] = ["Int", "Long", "Float", "Double", "Char", "Short", "Byte"];
 
 /// The synthetic call `new Array[T](n)` desugars to; lowered by
 /// [`crate::compiler`] to the zero-filling array builtin.
@@ -181,13 +186,16 @@ struct Parser {
     user_operators: HashSet<String>,
     /// See [`scan_instance_defs`].
     instance_defs: HashSet<String>,
-    /// See [`scan_widening_type_args`].
-    widening_type_args: bool,
+    /// See [`scan_numeric_aliases`].
+    numeric_aliases: HashMap<String, String>,
+    /// The names the program declares as classes, traits, enums or objects.
+    declared_types: HashSet<String>,
     /// See the same-named fields of [`Program`].
     member_types: HashMap<String, Vec<String>>,
     local_types: HashSet<String>,
     self_aliases: HashMap<String, String>,
     self_types: HashMap<String, Vec<String>>,
+    parent_types: HashMap<String, Vec<String>>,
     func_owners: HashMap<String, Vec<String>>,
 }
 
@@ -198,7 +206,8 @@ impl Parser {
         let def_clauses = scan_def_clauses(&toks);
         let user_operators = scan_user_operators(&toks);
         let instance_defs = scan_instance_defs(&toks);
-        let widening_type_args = scan_widening_type_args(&toks);
+        let numeric_aliases = scan_numeric_aliases(&toks);
+        let declared_types = scan_declared_types(&toks);
         Parser {
             toks,
             pos: 0,
@@ -231,13 +240,15 @@ impl Parser {
             empty_first_clause,
             def_clauses,
             instance_defs,
-            widening_type_args,
+            numeric_aliases,
+            declared_types,
             user_operators,
             declared: Vec::new(),
             member_types: HashMap::new(),
             local_types: HashSet::new(),
             self_aliases: HashMap::new(),
             self_types: HashMap::new(),
+            parent_types: HashMap::new(),
             func_owners: HashMap::new(),
         }
     }
@@ -251,94 +262,62 @@ fn scan_user_operators(toks: &[Token]) -> HashSet<String> {
         .collect()
 }
 
-/// Whether the token stream applies anything but a collection literal to type
-/// arguments naming a numeric type other than `Int`, or an alias that may
-/// stand for one. See [`Program::widening_type_args`].
-fn scan_widening_type_args(toks: &[Token]) -> bool {
+/// The transparent aliases of a numeric type (`type Id = Long`), by name: what
+/// a use ahead of the declaration or through its owner (`Types.Id`) stands for.
+/// A name given two meanings, or that of a type parameter, is left out.
+fn scan_numeric_aliases(toks: &[Token]) -> HashMap<String, String> {
     let kind = |i: usize| toks.get(i).map(|t| &t.kind);
     let word = |i: usize| match kind(i) {
         Some(Tok::Ident(w)) => w.as_str(),
         _ => "",
     };
-    let aliases: HashSet<&str> = (0..toks.len())
-        .filter(|&i| word(i) == "type")
-        .map(|i| word(i + 1))
-        .collect();
-    let classes: HashSet<&str> = (0..toks.len())
-        .filter(|&i| word(i) == "class")
-        .map(|i| word(i + 1))
-        .collect();
-    let wide = |w: &str| {
-        matches!(w, "Long" | "Double" | "Float" | "Short" | "Byte") || aliases.contains(w)
-    };
-    // The opening brackets not yet closed, each with whether a wide type has
-    // been read inside it.
-    let mut open: Vec<(usize, bool)> = Vec::new();
+    let mut found: HashMap<String, Option<String>> = HashMap::new();
     for i in 0..toks.len() {
-        match kind(i) {
-            Some(Tok::LBracket) => open.push((i, false)),
-            Some(Tok::RBracket) => {
-                let Some((at, found)) = open.pop() else {
-                    continue;
-                };
-                if let Some(outer) = open.last_mut() {
-                    outer.1 |= found;
-                }
-                let callee = at.checked_sub(1).map_or("", word);
-                let before = at.checked_sub(2).and_then(kind);
-                // `extends Foo[Long] {` opens a class body, not an argument.
-                let body = matches!(before, Some(Tok::Extends | Tok::New))
-                    || word(at.saturating_sub(2)) == "with";
-                let applied = match kind(i + 1) {
-                    Some(Tok::LParen) => true,
-                    Some(Tok::LBrace) => !body,
-                    _ => false,
-                };
-                let declared = before == Some(&Tok::Def) || word(at.saturating_sub(2)) == "class";
-                let selected = before == Some(&Tok::Dot);
-                let library = !selected || word(at.saturating_sub(3)) == "mutable";
-                let literal =
-                    library && KEPT_TYPE_ARGS.contains(&callee) && !classes.contains(callee);
-                let kept = literal || INT_SAFE_MEMBERS.contains(&callee);
-                if found && applied && !declared && !kept {
-                    return true;
+        let name = word(i + 1);
+        if word(i) == "type" && !name.is_empty() {
+            let full = word(i + 3);
+            let ends = !matches!(kind(i + 4), Some(Tok::Dot | Tok::LBracket | Tok::Op(_)))
+                && !kind(i + 4).is_some_and(Tok::is_arrow);
+            let transparent = i == 0 || word(i - 1) != "opaque";
+            let numeric = matches!(full, "Int" | "Long" | "Double" | "Float");
+            let meaning = (kind(i + 2) == Some(&Tok::Assign) && ends && transparent && numeric)
+                .then(|| full.to_string());
+            found
+                .entry(name.to_string())
+                .and_modify(|m| {
+                    if *m != meaning {
+                        *m = None;
+                    }
+                })
+                .or_insert(meaning);
+        }
+        let declares = kind(i) == Some(&Tok::Def) || matches!(word(i), "class" | "trait" | "enum");
+        if declares && kind(i + 2) == Some(&Tok::LBracket) {
+            for t in toks[i + 3..].iter().take_while(|t| t.kind != Tok::RBracket) {
+                if let Tok::Ident(w) = &t.kind {
+                    found.insert(w.clone(), None);
                 }
             }
-            Some(Tok::Ident(w)) if wide(w) => {
-                if let Some(innermost) = open.last_mut() {
-                    innermost.1 = true;
-                }
-            }
-            _ => {}
         }
     }
-    false
+    found
+        .into_iter()
+        .filter_map(|(name, full)| Some((name, full?)))
+        .collect()
 }
 
-/// Members whose type argument is kept ([`TYPED`], [`NEW_ARRAY`]) or widens no
-/// argument.
-const INT_SAFE_MEMBERS: &[&str] = &["empty", "ofDim", "isInstanceOf", "asInstanceOf"];
-
-/// The library collections whose literals keep their written type arguments,
-/// written bare or as members of the mutable package (`Expr::Collection::targs`,
-/// [`TYPED`]).
-const KEPT_TYPE_ARGS: &[&str] = &[
-    "List",
-    "Seq",
-    "Vector",
-    "Array",
-    "IndexedSeq",
-    "Set",
-    "Map",
-    "HashSet",
-    "HashMap",
-    "ListBuffer",
-    "ArrayBuffer",
-    "Buffer",
-    "Queue",
-    "Stack",
-    "ArrayDeque",
-];
+/// See [`Parser::declared_types`].
+fn scan_declared_types(toks: &[Token]) -> HashSet<String> {
+    toks.windows(2)
+        .filter_map(|w| match (&w[0].kind, &w[1].kind) {
+            (Tok::Object, Tok::Ident(n)) => Some(n.clone()),
+            (Tok::Ident(k), Tok::Ident(n)) if matches!(k.as_str(), "class" | "trait" | "enum") => {
+                Some(n.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
 
 /// The generic `def`s of a token stream that take an implicit clause or a
 /// context bound, by name, and each `object` whose `apply` is one.
@@ -843,7 +822,6 @@ impl Parser {
             &mut self.objects,
         )?;
         Ok(Program {
-            widening_type_args: self.widening_type_args,
             object_name,
             entry_is_object,
             top_level_defs,
@@ -871,6 +849,7 @@ impl Parser {
             local_types: std::mem::take(&mut self.local_types),
             self_aliases: std::mem::take(&mut self.self_aliases),
             self_types: std::mem::take(&mut self.self_types),
+            parent_types: std::mem::take(&mut self.parent_types),
             func_owners: std::mem::take(&mut self.func_owners),
         })
     }
@@ -999,7 +978,7 @@ impl Parser {
         let name = self.ident()?;
         // `extends Parent with Trait …`. `App` selects the run-the-body entry
         // form; any other supertype list is a mixin on the singleton.
-        let (parents, super_args) = self.parents_clause()?;
+        let (parents, super_args) = self.parents_clause(&name)?;
         let app_mode = parents.iter().any(|p| p == "App");
         // A bodyless singleton (`case object Red extends Color`) is the ADT
         // idiom and has no braces at all.
@@ -1250,7 +1229,7 @@ impl Parser {
             ..
         } = self.ctor_params(&name, tparams.clone(), bounds)?;
         // `extends Parent[(args)] [with T]*`.
-        let (parents, super_args) = self.parents_clause()?;
+        let (parents, super_args) = self.parents_clause(&name)?;
         self.skip_derives_clause();
         let ClassBody {
             body,
@@ -1681,7 +1660,7 @@ impl Parser {
         } else {
             None
         };
-        let (mut parents, _) = self.parents_clause()?;
+        let (mut parents, _) = self.parents_clause(&name)?;
         self.skip_derives_clause();
         self.eat(&Tok::LBrace)?;
         self.skip_seps();
@@ -1718,7 +1697,7 @@ impl Parser {
                         param_defaults,
                         ..
                     } = self.ctor_params(&case, Vec::new(), Vec::new())?;
-                    let (mut case_parents, super_args) = self.parents_clause()?;
+                    let (mut case_parents, super_args) = self.parents_clause(&case)?;
                     if !case_parents.contains(&name) {
                         case_parents.insert(0, name.clone());
                     }
@@ -1753,7 +1732,7 @@ impl Parser {
                     // `case Red extends Color(0xff0000)` — a singleton case passing
                     // the enum's constructor its arguments.
                     if self.is(&Tok::Extends) {
-                        let (case_parents, super_args) = self.parents_clause()?;
+                        let (case_parents, super_args) = self.parents_clause(&cases[first].0)?;
                         if case_parents.first() != Some(&name) || cases.len() != first + 1 {
                             return Err(format!(
                                 "scalars: an `enum` case may only extend its own enum (line {case_line})"
@@ -1895,9 +1874,12 @@ impl Parser {
     }
 
     /// An `extends P[(args)] [with T]*` clause: the supertype names in source
-    /// order plus the superclass constructor arguments (empty when absent).
-    fn parents_clause(&mut self) -> Result<(Vec<String>, Vec<Expr>), String> {
+    /// order plus the superclass constructor arguments (empty when absent). The
+    /// supertypes are recorded with their type arguments for `owner`, the type
+    /// being declared (see [`Program::parent_types`]).
+    fn parents_clause(&mut self, owner: &str) -> Result<(Vec<String>, Vec<Expr>), String> {
         let mut parents = Vec::new();
+        let mut types = Vec::new();
         let mut super_args = Vec::new();
         if !self.is(&Tok::Extends) {
             return Ok((parents, super_args));
@@ -1917,7 +1899,14 @@ impl Parser {
             }
             let p = self.ident()?;
             if self.is(&Tok::LBracket) {
-                self.skip_bracket_group();
+                let at = self.pos;
+                match self.type_args() {
+                    Ok(targs) => types.push(format!("{p}[{}]", targs.join(","))),
+                    Err(_) => {
+                        self.pos = at;
+                        self.skip_bracket_group();
+                    }
+                }
             }
             // Only the first parent (the superclass) may take arguments.
             if self.is(&Tok::LParen) {
@@ -1936,6 +1925,9 @@ impl Parser {
             } else {
                 break;
             }
+        }
+        if !types.is_empty() {
+            self.parent_types.insert(owner.to_string(), types);
         }
         Ok((parents, super_args))
     }
@@ -2071,6 +2063,40 @@ impl Parser {
         }
         self.eat(&Tok::RBracket)?;
         Ok(targs)
+    }
+
+    /// The type arguments of a call whose callee the parser does not type, when
+    /// they type its arguments (see [`is_numeric`]); any others are passed over.
+    fn numeric_type_args(&mut self) -> Vec<String> {
+        let at = self.pos;
+        match self.type_args() {
+            Ok(targs) if targs.iter().any(|t| is_numeric(t)) => targs,
+            _ => {
+                self.pos = at;
+                self.skip_bracket_group();
+                Vec::new()
+            }
+        }
+    }
+
+    /// `call` with the argument clauses after its first that the `def` `name`
+    /// declares: `f[Long](1)(g)` applies the type arguments to both.
+    fn further_clauses(&mut self, mut call: Expr, name: &str) -> Result<Expr, String> {
+        let declared = self.def_clauses.get(name);
+        let count = declared.and_then(|n| n.iter().max().copied()).unwrap_or(1);
+        for _ in 1..count {
+            let clause = if self.is(&Tok::LParen) {
+                self.arg_list()?
+            } else if self.is(&Tok::LBrace) {
+                vec![self.brace_arg()?]
+            } else {
+                break;
+            };
+            if let Expr::Call { args, .. } = &mut call {
+                args.extend(clause);
+            }
+        }
+        Ok(call)
     }
 
     fn skip_bracket_group(&mut self) {
@@ -4128,7 +4154,7 @@ impl Parser {
 
     /// Replace every alias name in a type text with what it stands for.
     fn expand_type_aliases(&self, ty: String) -> String {
-        if self.type_aliases.is_empty() {
+        if self.type_aliases.is_empty() && self.numeric_aliases.is_empty() {
             return ty;
         }
         let mut out = String::with_capacity(ty.len());
@@ -4137,7 +4163,15 @@ impl Parser {
         let flush = |word: &mut String, out: &mut String, after_dot: bool| {
             match self.type_aliases.get(word.as_str()) {
                 Some((params, full)) if params.is_empty() && !after_dot => out.push_str(full),
-                _ => out.push_str(word),
+                // `Types.Id`, or an `Id` declared further on.
+                _ => match self.numeric_aliases.get(word.as_str()) {
+                    Some(full) => {
+                        let path = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '.');
+                        out.truncate(out.trim_end_matches(path).len());
+                        out.push_str(full);
+                    }
+                    None => out.push_str(word),
+                },
             }
             word.clear();
         };
@@ -5357,16 +5391,15 @@ impl Parser {
             }
             // Optional `[T]` type arguments on a method (`xs.map[Int](f)`).
             let mutable = mutable_instance(&e, &name);
+            let kept = self.instance_defs.contains(&name)
+                || mutable.is_some()
+                || is_plain_member(&e, &name);
             let targs = if !self.is(&Tok::LBracket) {
                 Vec::new()
-            } else if self.instance_defs.contains(&name)
-                || mutable.is_some()
-                || is_plain_member(&e, &name)
-            {
+            } else if kept {
                 self.type_args()?
             } else {
-                self.skip_bracket_group();
-                Vec::new()
+                self.numeric_type_args()
             };
             // A method may be curried (`foldLeft(z)(op)`); flatten every trailing
             // argument list into the one call. A brace group takes the place of a
@@ -5395,13 +5428,10 @@ impl Parser {
                     name
                 };
                 e = if self.is(&Tok::LParen) {
-                    let mut e = self.bare_application(name, line)?;
-                    if let Expr::Collection { targs: t, .. } = &mut e {
-                        *t = targs;
-                    }
-                    e
+                    let e = self.bare_application(name.clone(), line)?;
+                    library_application(e, &name, targs)
                 } else if name == "Try" && self.is(&Tok::LBrace) {
-                    try_factory(&self.brace_arg()?, line)
+                    library_application(try_factory(&self.brace_arg()?, line), &name, targs)
                 } else {
                     Expr::Var(name)
                 };
@@ -5442,6 +5472,16 @@ impl Parser {
             }
             if self.is(&Tok::LBrace) && limit != Some(clauses) {
                 args.push(self.brace_arg()?);
+            }
+            // A member of the library types its arguments by the type arguments
+            // written; one the program declares does by its signature, which
+            // the compiler holds.
+            let declared = self.def_clauses.contains_key(&name);
+            if mutable.is_some() && !targs.is_empty() {
+                let targs: Vec<&str> = targs.iter().map(String::as_str).collect();
+                args = expect_elements(args, &targs);
+            } else if !kept && !declared {
+                args = library_args(&name, &targs, args);
             }
             // `Using.resource(res)(f)` — the `Using` desugar without the `Try`.
             if matches!(&e, Expr::Var(u) if u == "Using") && self.using_in_scope() {
@@ -5517,25 +5557,18 @@ impl Parser {
                         args: vec![e, Expr::Str(format!("{owner}[{}]", targs.join(", ")))],
                         line,
                     },
-                    None => self.type_applied(e, targs, line),
+                    None if !kept && !declared => e,
+                    None if self.at_clause() => e,
+                    None => type_applied(e, targs, line),
                 };
             }
         }
         Ok(e)
     }
 
-    /// `call` with its written type arguments kept (see [`TYPE_APPLY`]). A
-    /// further argument clause still to come leaves the call as it is: the
-    /// clauses are joined on the bare call.
-    fn type_applied(&self, call: Expr, targs: Vec<String>, line: u32) -> Expr {
-        if self.is(&Tok::LParen) || self.is(&Tok::LBrace) {
-            return call;
-        }
-        Expr::Call {
-            name: TYPE_APPLY.to_string(),
-            args: vec![call, Expr::Str(targs.join(", "))],
-            line,
-        }
+    /// Whether a further argument clause follows.
+    fn at_clause(&self) -> bool {
+        self.is(&Tok::LParen) || self.is(&Tok::LBrace)
     }
 
     /// The expression a bare identifier immediately applied to an argument list
@@ -6166,17 +6199,27 @@ impl Parser {
                     Vec::new()
                 };
                 let selects = !targs.is_empty() && self.instance_defs.contains(&name);
+                let numeric = targs.iter().any(|t| is_numeric(t));
+                let declared =
+                    self.def_clauses.contains_key(&name) || self.declared_types.contains(&name);
                 if self.is(&Tok::LParen) {
-                    let mut e = self.bare_application(name, line)?;
-                    if let Expr::Collection { targs: t, .. } = &mut e {
-                        *t = targs;
-                    } else if selects {
-                        return Ok(self.type_applied(e, targs, line));
+                    let e = self.bare_application(name.clone(), line)?;
+                    if !declared && !matches!(e, Expr::Call { .. }) || is_wrapper(&name) {
+                        return Ok(library_application(e, &name, targs));
                     }
-                    return Ok(e);
+                    if numeric && !selects {
+                        let e = self.further_clauses(e, &name)?;
+                        return Ok(type_applied(e, targs, line));
+                    }
+                    // A further argument clause still to come leaves the call as
+                    // it is: the clauses are joined on the bare call.
+                    return Ok(match selects && !self.at_clause() {
+                        true => type_applied(e, targs, line),
+                        false => e,
+                    });
                 }
                 if selects && !self.is(&Tok::LBrace) {
-                    return Ok(self.type_applied(Expr::Var(name), targs, line));
+                    return Ok(type_applied(Expr::Var(name), targs, line));
                 }
                 // `Numeric[T]` / `Integral[T]` / `Fractional[T]` — the companion's
                 // `apply`, which is `implicitly`.
@@ -6209,7 +6252,7 @@ impl Parser {
                     let arg = self.brace_arg()?;
                     // `Try { … }` is the factory too (see `bare_application`).
                     if name == "Try" {
-                        return Ok(try_factory(&arg, line));
+                        return Ok(library_application(try_factory(&arg, line), &name, targs));
                     }
                     return Ok(Expr::Call {
                         name,
@@ -6228,10 +6271,7 @@ impl Parser {
 
     /// One parenthesized element: an expression, optionally with a *type
     /// ascription* (`e: T`). Scala's ascription tells the typer which type to
-    /// use; the runtime here is dynamically typed, so the annotation is dropped —
-    /// except for the one ascription that is OBSERVABLE without a type checker,
-    /// a numeric widening (`(3: Double)` prints `3.0`, not `3`), which lowers to
-    /// the same `toDouble` conversion Scala's implicit widening performs.
+    /// use (see [`Self::ascription_tail`]).
     fn ascribed(&mut self) -> Result<Expr, String> {
         let line = self.line();
         // A group that is nothing BUT a placeholder does not become a function
@@ -6255,11 +6295,9 @@ impl Parser {
     /// inside parentheses. Every one of those sites shares this tail, so the
     /// parenthesized form and the bare form cannot drift apart.
     ///
-    /// The annotation itself is dropped: the runtime is dynamically typed on the
-    /// fusevm value model and nothing downstream reads a declared type. The one
-    /// exception is a numeric widening, which is observable WITHOUT a type
-    /// checker — `3: Double` prints `3.0`, not `3` — so it lowers to the same
-    /// `toDouble` conversion Scala's implicit widening performs.
+    /// The annotation is the type the expression is expected to have, which
+    /// [`expect`] pushes into it: `3: Double` is `3.0`, and `2147483647: Long`
+    /// a `Long`, whose arithmetic does not wrap.
     fn ascription_tail(&mut self, e: Expr, line: u32) -> Result<Expr, String> {
         if !self.is(&Tok::Colon) {
             return Ok(e);
@@ -6273,15 +6311,9 @@ impl Parser {
         }
         let ty = self.type_ref()?;
         Ok(match ty.as_str() {
-            "Double" | "Float" => Expr::Method {
-                recv: Box::new(e),
-                name: "toDouble".to_string(),
-                args: Vec::new(),
-                line,
-            },
             // A widening to `Any` keeps an integer's box (see
             // `Compiler::widened_to_any`).
-            "Any" | "AnyVal" | "Matchable" | "AnyRef" | "Object" => Expr::Call {
+            "AnyRef" | "Object" => Expr::Call {
                 name: ANY_WIDEN.to_string(),
                 args: vec![e],
                 line,
@@ -6290,10 +6322,10 @@ impl Parser {
             // the ascription is what an implicit is resolved against.
             _ if ty.contains('[') && undertyped(&e) => Expr::Call {
                 name: TYPED.to_string(),
-                args: vec![e, Expr::Str(ty)],
+                args: vec![expect(e, &ty), Expr::Str(ty)],
                 line,
             },
-            _ => e,
+            _ => expect(e, &ty),
         })
     }
 
@@ -6374,13 +6406,14 @@ impl Parser {
         // `new Array[T](n)` is the one `new` whose type argument is
         // load-bearing: it picks the zero value the array is filled with.
         let mut elem_ty = None;
+        let mut targs = Vec::new();
         if self.is(&Tok::LBracket) {
             if name == "Array" {
                 self.advance();
                 elem_ty = Some(self.type_ref()?);
                 self.eat(&Tok::RBracket)?;
             } else {
-                self.skip_bracket_group();
+                targs = self.numeric_type_args();
             }
         }
         let mut args = if self.is(&Tok::LParen) {
@@ -6439,7 +6472,11 @@ impl Parser {
         if mixes_in || self.is(&Tok::LBrace) {
             return self.anonymous_class(vec![name], args, line);
         }
-        Ok(eta_bare_args(Expr::New { name, args, line }))
+        let e = eta_bare_args(Expr::New { name, args, line });
+        Ok(match targs.is_empty() {
+            true => e,
+            false => type_applied(e, targs, line),
+        })
     }
 
     /// `new C(args) with M1 with M2 { body }` — an instance of an ANONYMOUS
@@ -7361,6 +7398,19 @@ fn of_dim(dims: &[Expr], ty: String, line: u32) -> Expr {
     method(rows, "toArray", Vec::new())
 }
 
+/// The application `e` of the library factory `name` to the type arguments
+/// `targs`, its arguments typed by them. A collection keeps them as well.
+fn library_application(mut e: Expr, name: &str, targs: Vec<String>) -> Expr {
+    if targs.is_empty() {
+        return e;
+    }
+    e = expect(e, &format!("{name}[{}]", targs.join(",")));
+    if let Expr::Collection { targs: t, .. } = &mut e {
+        *t = targs;
+    }
+    e
+}
+
 /// Expand the placeholders of a call whose argument list holds a BARE `_`.
 ///
 /// Scala expands at the smallest expression that PROPERLY contains the
@@ -8208,17 +8258,27 @@ fn function_literal(params: Vec<LambdaParam>, contextual: bool, body: Expr, line
     }
 }
 
-/// A function literal from its parameters and body. A parameter declared
-/// `Double` or `Float` is rebound under that type at the top of the body, so
-/// the argument is widened the way Scala widens it: `((x: Double) => x)(2)` is
-/// `2.0`. The parameter itself is renamed out of the way (`x` becomes `x$arg`)
-/// so the rebinding is an ordinary typed `val` that shadows nothing.
+/// `call` with its written type arguments kept (see [`TYPE_APPLY`]).
+fn type_applied(call: Expr, targs: Vec<String>, line: u32) -> Expr {
+    Expr::Call {
+        name: TYPE_APPLY.to_string(),
+        args: vec![call, Expr::Str(targs.join(", "))],
+        line,
+    }
+}
+
+/// A function literal from its parameters and body. A parameter whose declared
+/// type mentions a numeric one is rebound under that type at the top of the
+/// body: the argument is widened the way Scala widens it (`((x: Double) =>
+/// x)(2)` is `2.0`) and the body knows the width wherever the function goes.
+/// The parameter itself is renamed out of the way (`x` becomes `x$arg`) so the
+/// rebinding is an ordinary typed `val` that shadows nothing.
 fn typed_lambda(params: Vec<(String, Option<String>)>, body: Expr, line: u32) -> Expr {
     let mut rebinds = Vec::new();
     let names = params
         .into_iter()
-        .map(|(name, ty)| match ty.as_deref() {
-            Some("Double" | "Float") => {
+        .map(|(name, ty)| match &ty {
+            Some(t) if type_words(t).iter().any(|w| NUMERIC.contains(&w.as_str())) => {
                 let raw = format!("{name}$arg");
                 rebinds.push(Stmt {
                     kind: StmtKind::Local {
