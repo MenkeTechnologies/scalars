@@ -636,7 +636,8 @@ Implemented and checked against the reference `scala`:
   result type is fixed — including the widths Scala supplies from context rather
   than from the expression: a lambda parameter takes the element type of what it
   traverses (`List(2147483647, 2).map(_ * 2)` is `List(-2, 4)`), a class field and
-  a `def` return annotation carry their declared widths to a use site, and
+  a `def` return annotation carry their declared widths to a use site, a `def`
+  without one takes its body's (`def f(x: Int) = x * 2`), and
   `.sum`/`.product` take the collection's element type, so `(1 to 100000).sum` is
   `705082704`. See `BUGS.md` for the positions where no width can be proven and
   the 64-bit answer is kept instead of a guessed one.

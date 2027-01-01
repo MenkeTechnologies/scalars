@@ -15,8 +15,11 @@
 //! Scala's evaluate-the-range-once semantics.
 
 use crate::ast::*;
+use crate::lexer::CONTEXT_ARROW;
 use fusevm::{Chunk, ChunkBuilder, Op, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
+
+mod shape;
 
 /// The desugar target a `rust { ... }` block lowers to (see [`crate::rust_ffi`]).
 const RUST_COMPILE: &str = "__rust_compile";
@@ -36,6 +39,7 @@ struct Link {
     width: Option<NumTy>,
     ty: Option<Option<String>>,
     class: Option<Option<String>>,
+    shape: Option<Option<String>>,
 }
 
 struct Compiler {
@@ -127,12 +131,12 @@ struct Compiler {
     /// traversed (`xs.map(x => …)` types `x` as the element of `xs`) and
     /// restored afterwards, so a nested traversal does not leak its element type
     /// into the enclosing one.
-    lambda_param_widths: Vec<NumTy>,
+    lambda_param_widths: Vec<Width>,
     /// Lambda parameters bound for a static read of the lambda's BODY (see
     /// [`Compiler::method_elem_ty`]): consulted by [`Compiler::num_ty`] ahead
     /// of the bindings, innermost last. Interior mutability because the width
     /// analysis is otherwise a read-only walk.
-    body_params: std::cell::RefCell<Vec<(String, NumTy)>>,
+    body_params: std::cell::RefCell<Vec<(String, Width)>>,
     /// The links of the receiver chains under analysis, with what is already
     /// known of each (see [`Compiler::on_chain`]).
     links: std::cell::RefCell<HashMap<*const Expr, Link>>,
@@ -182,6 +186,11 @@ struct Compiler {
     /// `String`; naming the type is what lets one extension call chain into
     /// another (`5.sq.dbl`).
     func_ret_ty: HashMap<String, String>,
+    /// The type of each `def` and member `val` that declares none, under the
+    /// keys of [`Self::func_ret_ty`] (see [`Compiler::infer_results`]).
+    inferred_ret: HashMap<String, String>,
+    /// See the same-named field of [`Program`].
+    widening_type_args: bool,
     /// The conversion to the declared return type of the body being lowered
     /// (`SF64` for `: Double`, `SF32` for `: Float`), applied to every value it
     /// returns: `def f(): Double = 3` answers `3.0`. `None` outside a `def` and
@@ -363,7 +372,7 @@ struct PendingClosure {
     /// the call site that took the lambda: `xs.map(x => …)` types `x` as the
     /// element of `xs`. A parameter with no inferred width shadows any enclosing
     /// binding of the same name with [`NumTy::Unknown`] rather than inheriting it.
-    param_widths: Vec<NumTy>,
+    param_widths: Vec<Width>,
     /// The implicit scope at the lambda site. A `using` parameter of the
     /// enclosing `def` is a given inside the lambda too (`xs.reduce((a, b) =>
     /// summon[Ord[A]]…)`), and the body is emitted long after that `def`'s scope
@@ -485,6 +494,61 @@ fn linearize(name: &str, parents: &HashMap<&str, &[String]>) -> Vec<String> {
         out
     }
     go(name, parents, 0)
+}
+
+/// Give each `def` and `val` that declares no type the numeric one declared by
+/// the member it overrides: beside `def area: Double`, `def area = s * s`
+/// answers a `Double`.
+fn inherit_results(
+    classes: &mut [ClassDecl],
+    objects: &mut [ObjectDecl],
+    lin: &HashMap<String, Vec<String>>,
+) {
+    let mut declared: HashMap<(String, String), String> = HashMap::new();
+    for c in classes.iter() {
+        let defs = c.methods.iter().map(|m| (&m.name, &m.ret_ty));
+        let vals = c.body.iter().filter_map(|s| match &s.kind {
+            StmtKind::Local { name, ty, .. } => Some((name, ty)),
+            _ => None,
+        });
+        for (name, ty) in defs.chain(vals) {
+            if let Some(t) = ty.as_deref().filter(|t| is_numeric_type(t)) {
+                declared.insert((c.name.clone(), name.clone()), t.to_string());
+            }
+        }
+    }
+    let inherit = |owner: &str, methods: &mut [Func], body: &mut [Stmt]| {
+        let overridden = |name: &str| {
+            let supers = lin[owner].iter().skip(1);
+            supers
+                .filter_map(|o| declared.get(&(o.clone(), name.to_string())))
+                .next()
+                .cloned()
+        };
+        for m in methods.iter_mut().filter(|m| m.ret_ty.is_none()) {
+            m.ret_ty = overridden(&m.name);
+        }
+        for s in body {
+            if let StmtKind::Local { name, ty, .. } = &mut s.kind {
+                if ty.is_none() {
+                    *ty = overridden(name);
+                }
+            }
+        }
+    };
+    for c in classes {
+        inherit(&c.name, &mut c.methods, &mut c.body);
+    }
+    for o in objects {
+        inherit(&o.name, &mut o.methods, &mut o.body);
+    }
+}
+
+fn is_numeric_type(ty: &str) -> bool {
+    matches!(
+        ty.trim(),
+        "Int" | "Long" | "Double" | "Float" | "Short" | "Byte"
+    )
 }
 
 /// A function body's local slot map (see [`Compiler::scope`]).
@@ -740,6 +804,7 @@ fn compile_inner(prog: &Program, debug: bool) -> Result<Chunk, String> {
         .map(|n| (n.to_string(), linearize(n, &parents)))
         .collect();
     drop(parents);
+    inherit_results(&mut classes, &mut objects, &lin);
     inherit_into_objects(&mut objects, &classes, &lin);
     let by_name: HashMap<&str, &ClassDecl> = classes.iter().map(|c| (c.name.as_str(), c)).collect();
 
@@ -1127,6 +1192,8 @@ fn compile_inner(prog: &Program, debug: bool) -> Result<Chunk, String> {
             .filter_map(|f| f.ret_ty.clone().map(|t| (f.name.clone(), t)))
             .chain(member_ret_ty)
             .collect(),
+        inferred_ret: HashMap::new(),
+        widening_type_args: prog.widening_type_args,
         ret_conv: None,
         func_type_params: prog
             .functions
@@ -1206,6 +1273,7 @@ fn compile_inner(prog: &Program, debug: bool) -> Result<Chunk, String> {
         unwind: Vec::new(),
         try_counter: 0,
     };
+    c.infer_results(&prog.functions, &classes, &objects);
 
     // Publish each declared type's supertypes + constructor arity to the runtime
     // before anything runs: `case s: Shape` and the derived `case class` members
@@ -1557,7 +1625,7 @@ impl Compiler {
                 let converted_init = init.as_ref().and_then(|e| self.converted(e, ty.as_deref()));
                 let init = &match converted_init {
                     Some(c) => Some(c),
-                    None => init.clone(),
+                    None => init.as_ref().map(|e| typed_literal(e, ty.as_deref())),
                 };
                 // `lazy val x = e` — the initializer becomes a zero-argument
                 // thunk parked in a cell, and every read of `x` forces it once
@@ -1630,6 +1698,8 @@ impl Compiler {
                 let src = self.declare_place(&format!(" destr_{}", self.obj_counter));
                 self.emit_store(src);
                 let mut fail_jumps = Vec::new();
+                let shape = self.shape(init);
+                self.bind_shapes(pat, shape.as_deref());
                 self.match_pattern(pat, src, &mut fail_jumps)?;
                 let ok = self.b.emit(Op::Jump(0), 0);
                 let at = self.b.current_pos();
@@ -2522,10 +2592,10 @@ impl Compiler {
             // where that could not be proven it is unknown rather than inherited,
             // because inheriting would claim a width the parameter does not have.
             match pc.param_widths.get(i) {
-                Some(&w) if w != NumTy::Unknown => {
-                    self.widths.insert(p.clone(), Width::num(w));
+                Some(w) => {
+                    self.widths.insert(p.clone(), w.clone());
                 }
-                _ => {
+                None => {
                     self.widths.remove(p);
                 }
             }
@@ -2656,6 +2726,7 @@ impl Compiler {
     /// last arm raises `scala.MatchError` (via [`crate::host::SMATCHERR`]).
     fn match_expr(&mut self, scrut: &Expr, arms: &[MatchArm]) -> Result<(), String> {
         self.expr(scrut)?;
+        let shape = self.shape(scrut);
         self.match_counter += 1;
         let sname = format!(" match_{}", self.match_counter);
         let splace = self.declare_place(&sname);
@@ -2664,6 +2735,7 @@ impl Compiler {
         let mut end_jumps = Vec::new();
         for arm in arms {
             let mut fail_jumps = Vec::new();
+            self.bind_shapes(&arm.pat, shape.as_deref());
             self.match_pattern(&arm.pat, splace, &mut fail_jumps)?;
             if let Some(g) = &arm.guard {
                 self.expr(g)?;
@@ -2772,6 +2844,7 @@ impl Compiler {
             self.b.emit(Op::CallBuiltin(crate::host::EXC_TAKE, 0), 0);
             self.emit_store(held);
             let mut rejects = Vec::new();
+            self.bind_shapes(&arm.pat, None);
             if extractor {
                 self.match_pattern(&arm.pat, held, &mut rejects)?;
             } else if let Some(name) = catch_binding(&arm.pat) {
@@ -3065,16 +3138,11 @@ impl Compiler {
     /// Give the pattern variable `name` the static type `ty` when that names a
     /// class of the program, which is what supplies a method called on it with
     /// its defaults and its implicit clause. Any other type — a type parameter
-    /// reads like one — leaves it untyped.
+    /// reads like one — leaves it as [`Compiler::bind_shapes`] typed it.
     fn type_binder(&mut self, name: &str, ty: Option<&str>) {
-        match ty.filter(|t| self.classes.contains_key(&base_type(t))) {
-            Some(t) => {
-                let w = self.binding_width(Some(t), None);
-                self.widths.insert(name.to_string(), w);
-            }
-            None => {
-                self.widths.remove(name);
-            }
+        if let Some(t) = ty.filter(|t| self.classes.contains_key(&base_type(t))) {
+            let w = self.binding_width(Some(t), None);
+            self.widths.insert(name.to_string(), w);
         }
     }
 
@@ -4018,7 +4086,10 @@ impl Compiler {
             } = recv
             {
                 if m == "iterate" && first.len() == 1 && is_iterator(inner) {
-                    return mk("iterate", vec![first[0].clone(), args[0].clone()]);
+                    return mk(
+                        "iterate",
+                        vec![first[0].clone(), self.typed_step(&first[0], &args[0])],
+                    );
                 }
                 if m == "unfold" && first.len() == 1 && is_iterator(inner) {
                     return mk("unfold", vec![first[0].clone(), args[0].clone()]);
@@ -4029,7 +4100,10 @@ impl Compiler {
             return None;
         }
         match (name, args.len()) {
-            ("iterate", 2) => mk("iterate", vec![args[0].clone(), args[1].clone()]),
+            ("iterate", 2) => mk(
+                "iterate",
+                vec![args[0].clone(), self.typed_step(&args[0], &args[1])],
+            ),
             ("from", 1) => mk("from", vec![args[0].clone()]),
             ("unfold", 2) => mk("unfold", vec![args[0].clone(), args[1].clone()]),
             ("from", 2) => mk("from", vec![args[0].clone(), args[1].clone()]),
@@ -4076,7 +4150,10 @@ impl Compiler {
             } = recv
             {
                 if m == "iterate" && first.len() == 1 && is_lazylist_companion(inner) {
-                    return mk("iterate", vec![first[0].clone(), args[0].clone()]);
+                    return mk(
+                        "iterate",
+                        vec![first[0].clone(), self.typed_step(&first[0], &args[0])],
+                    );
                 }
                 if m == "unfold" && first.len() == 1 && is_lazylist_companion(inner) {
                     return mk("unfold", vec![first[0].clone(), args[0].clone()]);
@@ -4089,7 +4166,10 @@ impl Compiler {
         match (name, args.len()) {
             // The parser merges a curried call's clauses, so `iterate(1)(f)`
             // arrives as one call of two arguments.
-            ("iterate", 2) => mk("iterate", vec![args[0].clone(), args[1].clone()]),
+            ("iterate", 2) => mk(
+                "iterate",
+                vec![args[0].clone(), self.typed_step(&args[0], &args[1])],
+            ),
             ("from", 1) => mk("from", vec![args[0].clone()]),
             ("unfold", 2) => mk("unfold", vec![args[0].clone(), args[1].clone()]),
             ("from", 2) => mk("from", vec![args[0].clone(), args[1].clone()]),
@@ -5493,7 +5573,7 @@ impl Compiler {
             Op::CallBuiltin(crate::host::SMETHOD, idx.len() as u8 + 2),
             line,
         );
-        self.compound_tail(op, value, NumTy::Unknown, None)?;
+        self.compound_tail(op, value, self.num_ty(place), None)?;
         let uc = self.b.add_constant(Value::str("update".to_string()));
         self.b.emit(Op::LoadConst(uc), line);
         self.b.emit(
@@ -6427,12 +6507,17 @@ impl Compiler {
     fn static_type_of(&self, e: &Expr) -> Option<String> {
         if let Expr::Call { name, args, .. } = e {
             if name == crate::parser::TYPED {
-                if let [_, Expr::Str(ty)] = args.as_slice() {
-                    return Some(ty.clone());
-                }
+                return match args.as_slice() {
+                    [Expr::Lambda { .. }, _] => None,
+                    [_, Expr::Str(ty)] => Some(ty.clone()),
+                    _ => None,
+                };
             }
         }
         if let Expr::Var(n) = e {
+            if let Some(w) = self.analysed_param(n) {
+                return w.shape.or_else(|| w.num.name().map(str::to_string));
+            }
             if let Some(t) = self.widths.get(n).and_then(|w| w.ty.clone()) {
                 return Some(t);
             }
@@ -6528,12 +6613,7 @@ impl Compiler {
                 Expr::Float(_) => "Double",
                 Expr::Float32(_) => "Float",
                 Expr::Long(_) => "Long",
-                _ => match self.num_ty(e) {
-                    NumTy::Int => "Int",
-                    NumTy::Long => "Long",
-                    NumTy::Float32 => "Float",
-                    NumTy::Unknown => return None,
-                },
+                _ => self.num_ty_of(e).name()?,
             }
             .to_string(),
         )
@@ -7034,7 +7114,16 @@ impl Compiler {
                     } else {
                         p.ty.as_deref()
                     };
-                    self.converted(a, to).unwrap_or(a.clone())
+                    self.converted(a, to).unwrap_or_else(|| match &p.ty {
+                        Some(ty) if matches!(a, Expr::Lambda { .. }) && !p.by_name => {
+                            let subst = match self.widening_type_args {
+                                true => Vec::new(),
+                                false => self.infer_type_args(name, args),
+                            };
+                            typed_literal(a, Some(&substitute_type(ty, &subst)))
+                        }
+                        _ => a.clone(),
+                    })
                 }
                 _ => a.clone(),
             })
@@ -8010,7 +8099,13 @@ impl Compiler {
         // later, out of a queue, with no memory of the call it came from. Saved
         // and restored so `xs.map(x => ys.filter(y => …))` gives each body its
         // own element type instead of the innermost winning both.
-        let pw = self.traversal_param_widths(recv, name, args);
+        let typed_args = self.fold_branches(recv, name, args);
+        let args = typed_args.as_deref().unwrap_or(args);
+        let mut pw = self.lambda_widths(recv, name, args);
+        if pw.is_empty() {
+            let widths = self.traversal_param_widths(recv, name, args);
+            pw = widths.into_iter().map(Width::num).collect();
+        }
         let saved = std::mem::replace(&mut self.lambda_param_widths, pw);
         let r = self.method_inner(recv, name, args, line);
         self.lambda_param_widths = saved;
@@ -9848,6 +9943,13 @@ impl Compiler {
         }
         // `(e, "T")` — `e`, its type known only to the type naming.
         if name == crate::parser::TYPED {
+            if let [f @ Expr::Lambda { .. }, Expr::Str(ty)] = args {
+                let widths = self.function_param_widths(ty);
+                let saved = std::mem::replace(&mut self.lambda_param_widths, widths);
+                let r = self.expr(f);
+                self.lambda_param_widths = saved;
+                return r;
+            }
             return self.expr(&args[0]);
         }
         if name == crate::parser::ANY_WIDEN {
@@ -10750,6 +10852,7 @@ impl Compiler {
                 Some(t) => Some(normalize_type(t)),
                 None => init.and_then(|e| self.static_type_name(e)),
             },
+            shape: self.local_shape(ty, init),
         }
     }
 
@@ -10758,6 +10861,14 @@ impl Compiler {
     /// records `Box`, so `b.n` can read `Box`'s declared field width.
     fn class_of(&self, e: &Expr) -> Option<String> {
         self.on_chain(e, |l| &mut l.class, || self.class_named_by(e))
+    }
+
+    /// The binding `name` of the literal or block whose body is being analysed,
+    /// which shadows one in scope.
+    fn analysed_param(&self, name: &str) -> Option<Width> {
+        let params = self.body_params.borrow();
+        let found = params.iter().rev().find(|(p, _)| p == name);
+        found.map(|(_, w)| w.clone())
     }
 
     fn class_named_by(&self, e: &Expr) -> Option<String> {
@@ -10773,7 +10884,13 @@ impl Compiler {
                 .get(name)
                 .filter(|m| m.is_case)
                 .map(|_| name.clone()),
-            Expr::Var(n) => self.widths.get(n).and_then(|w| w.cls.clone()),
+            Expr::Var(n) => match self.analysed_param(n) {
+                Some(w) => w
+                    .shape
+                    .map(|t| base_type(&t))
+                    .filter(|t| self.classes.contains_key(t)),
+                None => self.widths.get(n).and_then(|w| w.cls.clone()),
+            },
             Expr::Method {
                 recv, name, args, ..
             } => self.member_class(recv, name, args),
@@ -10825,8 +10942,21 @@ impl Compiler {
     /// syntax. It types a lambda parameter traversing the collection, and it is
     /// the result width of `sum`/`product`/`max`/`min`.
     fn elem_ty(&self, e: &Expr) -> NumTy {
+        match self.elem_ty_of(e) {
+            NumTy::Unknown => self
+                .shape(e)
+                .and_then(|t| self.element(&t))
+                .map_or(NumTy::Unknown, |t| declared_width(&t)),
+            proven => proven,
+        }
+    }
+
+    fn elem_ty_of(&self, e: &Expr) -> NumTy {
         match e {
-            Expr::Var(n) => self.widths.get(n).map_or(NumTy::Unknown, |w| w.elem),
+            Expr::Var(n) => match self.analysed_param(n) {
+                Some(w) => w.elem,
+                None => self.widths.get(n).map_or(NumTy::Unknown, |w| w.elem),
+            },
             // A collection literal is typed by its elements: `List(1, 2)` is a
             // `List[Int]`, `List(1L, 2L)` a `List[Long]`, and a mixed or
             // non-integer one answers `Unknown` through `combine`. An EMPTY
@@ -10835,6 +10965,11 @@ impl Compiler {
             // A `Char` element makes it a collection of `Char`s, whose `sum` is a
             // `Char` (`CharIsIntegral.plus`), not the `Int` a `Char` widens to
             // in arithmetic — the rule `'a' to 'e'` follows below.
+            Expr::Collection { ctor, targs, .. }
+                if SEQ_CTORS.contains(&ctor.as_str()) && !targs.is_empty() =>
+            {
+                declared_width(&targs[0])
+            }
             Expr::Collection { ctor, elems, .. } if SEQ_CTORS.contains(&ctor.as_str()) => {
                 if elems.iter().any(|x| matches!(x, Expr::Char(_))) {
                     return NumTy::Unknown;
@@ -10893,7 +11028,8 @@ impl Compiler {
         ) = (args, name)
         {
             if let [p] = params.as_slice() {
-                let pw = self.elem_ty(recv);
+                let pw = self.lambda_widths(recv, name, args).pop();
+                let pw = pw.unwrap_or_else(|| Width::num(self.elem_ty(recv)));
                 self.body_params.borrow_mut().push((p.clone(), pw));
                 let r = if name == "map" {
                     self.num_ty(body)
@@ -10910,7 +11046,14 @@ impl Compiler {
     /// The statically known numeric width of `e` — see [`NumTy`]. Everything
     /// this cannot prove answers [`NumTy::Unknown`], which suppresses narrowing.
     fn num_ty(&self, e: &Expr) -> NumTy {
-        self.on_chain(e, |l| &mut l.width, || self.num_ty_of(e))
+        self.on_chain(
+            e,
+            |l| &mut l.width,
+            || match self.num_ty_of(e) {
+                NumTy::Unknown => self.shape(e).map_or(NumTy::Unknown, |t| declared_width(&t)),
+                proven => proven,
+            },
+        )
     }
 
     fn num_ty_of(&self, e: &Expr) -> NumTy {
@@ -10928,7 +11071,7 @@ impl Compiler {
                     .iter()
                     .rev()
                     .find(|(p, _)| p == n)
-                    .map(|(_, w)| *w);
+                    .map(|(_, w)| w.num);
                 bound.unwrap_or_else(|| self.widths.get(n).map_or(NumTy::Unknown, |w| w.num))
             }
             // `-x` and `~x` keep their operand's width.
@@ -10944,19 +11087,6 @@ impl Compiler {
             Expr::Method {
                 recv, name, args, ..
             } => self.method_width(recv, name, args),
-            // Branches of one width; any other pair is a union of the two.
-            Expr::If {
-                then,
-                els: Some(els),
-                ..
-            } => {
-                let w = self.num_ty(then);
-                if w == self.num_ty(els) {
-                    w
-                } else {
-                    NumTy::Unknown
-                }
-            }
             // A call to a user `def` with a declared return type. This is the
             // only width a call site can know: the body is compiled separately
             // and its result is whatever the annotation promised.
@@ -10970,30 +11100,6 @@ impl Compiler {
                 None if args.len() == 1 => self.widths.get(name).map_or(NumTy::Unknown, |w| w.elem),
                 None => NumTy::Unknown,
             },
-            // A block is its LAST expression, read with the block's own `val`s
-            // bound to their widths (`{ val y = x * 3; y.toLong }` is a `Long`).
-            Expr::Block(stmts) => {
-                let Some((last, init)) = stmts.split_last() else {
-                    return NumTy::Unknown;
-                };
-                let StmtKind::Expr(result) = &last.kind else {
-                    return NumTy::Unknown;
-                };
-                let mark = self.body_params.borrow().len();
-                for s in init {
-                    if let StmtKind::Local { name, ty, init, .. } = &s.kind {
-                        let w = match (ty, init) {
-                            (Some(t), _) => declared_width(t),
-                            (None, Some(e)) => self.num_ty(e),
-                            (None, None) => NumTy::Unknown,
-                        };
-                        self.body_params.borrow_mut().push((name.clone(), w));
-                    }
-                }
-                let w = self.num_ty(result);
-                self.body_params.borrow_mut().truncate(mark);
-                w
-            }
             _ => NumTy::Unknown,
         }
     }
@@ -11098,11 +11204,8 @@ impl Compiler {
                 let mark = self.body_params.borrow().len();
                 for s in init {
                     if let StmtKind::Local { name, ty, init, .. } = &s.kind {
-                        let w = match (ty, init) {
-                            (Some(t), _) => declared_width(t),
-                            (None, Some(x)) => self.num_ty(x),
-                            (None, None) => NumTy::Unknown,
-                        };
+                        let shape = self.local_shape(ty.as_deref(), init.as_ref());
+                        let w = self.shape_width(shape);
                         self.body_params.borrow_mut().push((name.clone(), w));
                     }
                 }
@@ -11128,11 +11231,8 @@ impl Compiler {
                 let mark = self.body_params.borrow().len();
                 for s in init {
                     if let StmtKind::Local { name, ty, init, .. } = &s.kind {
-                        let w = match (ty, init) {
-                            (Some(t), _) => declared_width(t),
-                            (None, Some(x)) => self.num_ty(x),
-                            (None, None) => NumTy::Unknown,
-                        };
+                        let shape = self.local_shape(ty.as_deref(), init.as_ref());
+                        let w = self.shape_width(shape);
                         self.body_params.borrow_mut().push((name.clone(), w));
                     }
                 }
@@ -11200,7 +11300,7 @@ impl Compiler {
                 if let ([p], Some((_, targs))) = (params.as_slice(), to.split_once('[')) {
                     let one = split_type_args(targs.strip_suffix(']')?);
                     if matches!(one.as_slice(), [t] if is_any_type(t)) {
-                        let pw = self.elem_ty(recv);
+                        let pw = Width::num(self.elem_ty(recv));
                         self.body_params.borrow_mut().push((p.clone(), pw));
                         let wb = self.widened(body, "Any");
                         self.body_params.borrow_mut().pop();
@@ -11319,20 +11419,26 @@ impl Compiler {
         };
         meta.field_names
             .iter()
-            .filter_map(|f| {
-                let w = *meta.member_widths.get(f)?;
+            .map(|f| {
+                let shape = self
+                    .component_type(cls, f)
+                    .or_else(|| self.member_shape(&method_sub_name(cls, f)));
+                let typed = self.shape_width(shape);
+                let w = match meta.member_widths.get(f) {
+                    Some(&w) if w != NumTy::Unknown => w,
+                    _ => typed.num,
+                };
                 let cls = meta
                     .field_types
                     .get(f)
                     .filter(|t| self.classes.contains_key(t.as_str()))
                     .cloned();
-                Some((
-                    f.clone(),
-                    Width {
-                        cls,
-                        ..Width::num(w)
-                    },
-                ))
+                let width = Width {
+                    cls,
+                    num: w,
+                    ..typed
+                };
+                (f.clone(), width)
             })
             .collect()
     }
@@ -12842,7 +12948,7 @@ fn companion_factory(owner: &str, name: &str, args: &[Expr], line: u32) -> Optio
             let (i, j) = ("_$row".to_string(), "_$col".to_string());
             let cell = if name == "tabulate" {
                 m(
-                    f.clone(),
+                    typed_literal(f, Some("(Int,Int)=>?")),
                     "apply",
                     vec![Expr::Var(i.clone()), Expr::Var(j.clone())],
                 )
@@ -12973,13 +13079,15 @@ fn range_factory(name: &str, args: &[Expr], line: u32) -> Option<Expr> {
     })
 }
 
-/// Whether a declared type is `Any` or one of the supertypes an integer is
-/// widened to on the way there.
+/// Whether a declared type is `Any`, one of the supertypes an integer is
+/// widened to on the way there, or a union of integer types (`Int | Long`),
+/// whose values only a type test tells apart.
 fn is_any_type(ty: &str) -> bool {
+    let integer = |t: &&str| matches!(t.trim(), "Int" | "Long" | "Short" | "Byte");
     matches!(
         ty.trim(),
         "Any" | "AnyVal" | "Matchable" | "AnyRef" | "Object" | "java.lang.Object"
-    )
+    ) || ty.split('|').filter(integer).count() > 1
 }
 
 /// A type name's last dotted segment (`collection.immutable.List` is `List`).
@@ -13185,6 +13293,9 @@ struct Width {
     /// one: what types a method call on it (`xs.headOption` is `Option[Int]`)
     /// for type-argument inference.
     ty: Option<String>,
+    /// The type as far as widths need it (see [`shape`]), which may be proven
+    /// where [`Self::ty`] is not.
+    shape: Option<String>,
 }
 
 impl Width {
@@ -13197,7 +13308,32 @@ impl Width {
     }
 }
 
+/// The function literal `e` with its declared type `ty` attached, which types
+/// its parameters; any other expression as it is.
+fn typed_literal(e: &Expr, ty: Option<&str>) -> Expr {
+    match (e, ty) {
+        (Expr::Lambda { .. }, Some(ty)) if ty.contains("=>") && !ty.contains(CONTEXT_ARROW) => {
+            Expr::Call {
+                name: crate::parser::TYPED.to_string(),
+                args: vec![e.clone(), Expr::Str(ty.to_string())],
+                line: 0,
+            }
+        }
+        _ => e.clone(),
+    }
+}
+
 impl NumTy {
+    /// The type of this width.
+    fn name(self) -> Option<&'static str> {
+        match self {
+            NumTy::Int => Some("Int"),
+            NumTy::Long => Some("Long"),
+            NumTy::Float32 => Some("Float"),
+            NumTy::Unknown => None,
+        }
+    }
+
     /// The width of a binary numeric result, under Scala's promotion rule: two
     /// `Int`s stay `Int`, and a `Long` on either side promotes the whole
     /// expression to `Long` (so `2147483647 + 1L` is 2147483648, not a wrap).

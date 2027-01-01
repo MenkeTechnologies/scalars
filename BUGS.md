@@ -2146,15 +2146,39 @@ reported as parse/compile errors, never silently mis-run.
   `(1 to 100000).sum` answers `705082704`. A collection's element width comes
   from a literal's elements, a declared `List[Int]`, a range's endpoints, or an
   element-preserving combinator (`filter`, `take`, `sorted`, …).
-  A `map`/`flatMap` result is typed by its function's BODY, read with the
-  parameter bound to the receiver's element width (`(1 to 100000).map(_ *
-  2).sum` wraps at 32 bits, `xs.map(_.toLong)` is a `List[Long]`); a body this
-  cannot type (a block, an `if` of mixed widths) leaves the result unproven, so
-  a later `sum`/`product` over it stays 64-bit. Measured cost: compiling the
-  first 120 corpus programs, 3.75G instructions before and 3.70G–3.76G after
-  (within run-to-run noise).
-  A `def` with no return annotation is also unproven — Scala infers one from the
-  body and this frontend does not.
+  Beyond those, `src/compiler/shape.rs` follows an expression's static type as
+  text (`List[(String,Int)]`) through collection methods, lambda parameters,
+  pattern variables, tuple members, `Map`/`Option`/`Either`/`Try` contents, a
+  function value's type, and the result of a `def` that declares none (`def f(x:
+  Int) = x * 2` wraps at its call site). It decides widths only, and answers
+  nothing rather than guess.
+
+  What still goes unwrapped, as the 64-bit value:
+
+  - A function passed to a member of a generic class of the program (`class
+    Cell[A](var v: A) { def update(f: A => A) = … }`, `Cell(2147483647)
+    .update(_ + 1)`).
+  - Results of calls in a program that applies anything but a collection literal
+    to type arguments naming another numeric type (`Option[Long](1)`,
+    `xs.foldLeft[Long](0)(f)`) or an alias. There the `1` is a `Long`, the call
+    does not keep those arguments, and a wrap on the strength of the `1` would
+    destroy a right answer. So `Program::widening_type_args` stops the type of
+    EVERY call in the program being followed; the rules above this list still
+    apply, and two of them wrap where Scala does not: a fold's seed
+    (`List(1).foldLeft[Long](2147483647)(_ + _)`) and a `map`'s result
+    (`xs.map[Long](x => 2147483647).map(_ + 1)`). Keeping the arguments on the
+    call would close both and remove the restriction.
+
+  An ascribed literal wraps at the literal's own width: `(2147483647: Long) + 1`
+  is `-2147483648`, where Scala's is `2147483648`.
+
+  A member that declares no result takes the numeric one of the member it
+  overrides, so `def area = s * s` or `val area = s * s` beside `def area:
+  Double` answers a `Double`.
+
+  Nearby and open: an `Int` stored where a `Double` element is expected stays an
+  integer (`List[Double](1, 2).map(_ / 4)` is `List(0, 0)`, Scala's is
+  `List(0.25, 0.5)`).
 - **The `%x`/`%X`/`%o` format conversions take their width from the static type
   only where the compiler can prove it.** Java writes the two's-complement bit
   pattern at the width of the operand's boxed type — `Byte` 8 bits, `Short` 16,
@@ -2531,24 +2555,12 @@ against the same pair.
 declares a member sharing the name (`class Thing { def abs: Int = 5 }` makes
 every `abs` suspect), because a stdlib width rule must not outrank a user
 declaration. Receivers that are literals, or whose numeric width is already
-proven, are exempt. One cost of that rule is unfixed:
+proven, are exempt. A receiver of unproven width answers the unnarrowed result,
+in the cases listed under "Integer arithmetic narrows to 32 bits only where the
+width is PROVEN".
 
-**A receiver of unproven width answers the unnarrowed result.** The exemption
-is driven by `num_ty`, so a receiver it cannot prove — a `def` with no declared
-result, an `Option`'s element, a `match` — stays poisoned and the result is not
-narrowed to 32 bits:
-
-    def pick(b: Boolean) = if b then -2147483648 else 0
-    println(pick(true).abs)    // scala: -2147483648, scalars: 2147483648
-
-Declining to narrow is not the safe direction: the `Int` boundary is where the
-widths disagree, so an unproven receiver silently takes the 64-bit answer. The
-same gap shows in plain arithmetic on any unproven `Int` (`pick(false) +
-2147483647 + 1`, `Some(2147483647).map(_ + 1)`, a `case h :: t` binder, a
-tuple's `_1`, a `Map`'s values), with no name collision needed. An `if` whose
-branches agree is typed by them.
-
-The width, type and class of each link of a receiver chain are worked out once
+The width, type, class and shape of each link of a receiver chain are worked out
+once
 (`Compiler::on_chain`). Each asked the others about the link before it, so
 compiling a chain such as `x.abs.abs…` beside a class declaring `abs` took
 time exponential in its length.

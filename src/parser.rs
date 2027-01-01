@@ -111,6 +111,9 @@ struct Parser {
     objects: Vec<ObjectDecl>,
     /// What each `import`'s named selectors bind — see [`Program::imports`].
     imports: HashMap<String, Vec<String>>,
+    /// The type of the function literal read last, when every parameter of it
+    /// is annotated.
+    literal_type: Option<String>,
     /// The `export` clauses of class and object bodies.
     exports: Vec<Export>,
     /// How many `scala.util.boundary` blocks were read, which numbers their labels.
@@ -178,6 +181,8 @@ struct Parser {
     user_operators: HashSet<String>,
     /// See [`scan_instance_defs`].
     instance_defs: HashSet<String>,
+    /// See [`scan_widening_type_args`].
+    widening_type_args: bool,
     /// See the same-named fields of [`Program`].
     member_types: HashMap<String, Vec<String>>,
     local_types: HashSet<String>,
@@ -193,6 +198,7 @@ impl Parser {
         let def_clauses = scan_def_clauses(&toks);
         let user_operators = scan_user_operators(&toks);
         let instance_defs = scan_instance_defs(&toks);
+        let widening_type_args = scan_widening_type_args(&toks);
         Parser {
             toks,
             pos: 0,
@@ -200,6 +206,7 @@ impl Parser {
             classes: Vec::new(),
             objects: Vec::new(),
             imports: HashMap::new(),
+            literal_type: None,
             exports: Vec::new(),
             boundary_seq: 0,
             wildcards: Vec::new(),
@@ -224,6 +231,7 @@ impl Parser {
             empty_first_clause,
             def_clauses,
             instance_defs,
+            widening_type_args,
             user_operators,
             declared: Vec::new(),
             member_types: HashMap::new(),
@@ -242,6 +250,95 @@ fn scan_user_operators(toks: &[Token]) -> HashSet<String> {
         .filter_map(|w| def_operator(&w[1].kind))
         .collect()
 }
+
+/// Whether the token stream applies anything but a collection literal to type
+/// arguments naming a numeric type other than `Int`, or an alias that may
+/// stand for one. See [`Program::widening_type_args`].
+fn scan_widening_type_args(toks: &[Token]) -> bool {
+    let kind = |i: usize| toks.get(i).map(|t| &t.kind);
+    let word = |i: usize| match kind(i) {
+        Some(Tok::Ident(w)) => w.as_str(),
+        _ => "",
+    };
+    let aliases: HashSet<&str> = (0..toks.len())
+        .filter(|&i| word(i) == "type")
+        .map(|i| word(i + 1))
+        .collect();
+    let classes: HashSet<&str> = (0..toks.len())
+        .filter(|&i| word(i) == "class")
+        .map(|i| word(i + 1))
+        .collect();
+    let wide = |w: &str| {
+        matches!(w, "Long" | "Double" | "Float" | "Short" | "Byte") || aliases.contains(w)
+    };
+    // The opening brackets not yet closed, each with whether a wide type has
+    // been read inside it.
+    let mut open: Vec<(usize, bool)> = Vec::new();
+    for i in 0..toks.len() {
+        match kind(i) {
+            Some(Tok::LBracket) => open.push((i, false)),
+            Some(Tok::RBracket) => {
+                let Some((at, found)) = open.pop() else {
+                    continue;
+                };
+                if let Some(outer) = open.last_mut() {
+                    outer.1 |= found;
+                }
+                let callee = at.checked_sub(1).map_or("", word);
+                let before = at.checked_sub(2).and_then(kind);
+                // `extends Foo[Long] {` opens a class body, not an argument.
+                let body = matches!(before, Some(Tok::Extends | Tok::New))
+                    || word(at.saturating_sub(2)) == "with";
+                let applied = match kind(i + 1) {
+                    Some(Tok::LParen) => true,
+                    Some(Tok::LBrace) => !body,
+                    _ => false,
+                };
+                let declared = before == Some(&Tok::Def) || word(at.saturating_sub(2)) == "class";
+                let selected = before == Some(&Tok::Dot);
+                let library = !selected || word(at.saturating_sub(3)) == "mutable";
+                let literal =
+                    library && KEPT_TYPE_ARGS.contains(&callee) && !classes.contains(callee);
+                let kept = literal || INT_SAFE_MEMBERS.contains(&callee);
+                if found && applied && !declared && !kept {
+                    return true;
+                }
+            }
+            Some(Tok::Ident(w)) if wide(w) => {
+                if let Some(innermost) = open.last_mut() {
+                    innermost.1 = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Members whose type argument is kept ([`TYPED`], [`NEW_ARRAY`]) or widens no
+/// argument.
+const INT_SAFE_MEMBERS: &[&str] = &["empty", "ofDim", "isInstanceOf", "asInstanceOf"];
+
+/// The library collections whose literals keep their written type arguments,
+/// written bare or as members of the mutable package (`Expr::Collection::targs`,
+/// [`TYPED`]).
+const KEPT_TYPE_ARGS: &[&str] = &[
+    "List",
+    "Seq",
+    "Vector",
+    "Array",
+    "IndexedSeq",
+    "Set",
+    "Map",
+    "HashSet",
+    "HashMap",
+    "ListBuffer",
+    "ArrayBuffer",
+    "Buffer",
+    "Queue",
+    "Stack",
+    "ArrayDeque",
+];
 
 /// The generic `def`s of a token stream that take an implicit clause or a
 /// context bound, by name, and each `object` whose `apply` is one.
@@ -746,6 +843,7 @@ impl Parser {
             &mut self.objects,
         )?;
         Ok(Program {
+            widening_type_args: self.widening_type_args,
             object_name,
             entry_is_object,
             top_level_defs,
@@ -3821,7 +3919,20 @@ impl Parser {
             };
             // `val n = 3: Long` — the bare ascription form. A `:` cannot start
             // the next statement, so it can only continue this initializer.
-            Some(self.ascription_tail(e, line)?)
+            let e = self.ascription_tail(e, line)?;
+            // `val f = (a: Int, b: Int) => a * b`: the written parameter types
+            // type the body, and `f`'s calls.
+            let literal = matches!(&e, Expr::Lambda { params, .. } if !params.is_empty());
+            Some(
+                match self.literal_type.take().filter(|_| literal && ty.is_none()) {
+                    Some(t) => Expr::Call {
+                        name: TYPED.to_string(),
+                        args: vec![e, Expr::Str(t)],
+                        line,
+                    },
+                    None => e,
+                },
+            )
         } else {
             None
         };
@@ -4837,6 +4948,8 @@ impl Parser {
                 self.ascription_tail(e, line)?
             }
         };
+        let types: Option<Vec<String>> = params.iter().map(|(_, ty)| ty.clone()).collect();
+        self.literal_type = types.map(|t| format!("({})=>?", t.join(",")));
         Ok(function_literal(params, contextual, body, line))
     }
 
@@ -5243,9 +5356,13 @@ impl Parser {
                 continue;
             }
             // Optional `[T]` type arguments on a method (`xs.map[Int](f)`).
+            let mutable = mutable_instance(&e, &name);
             let targs = if !self.is(&Tok::LBracket) {
                 Vec::new()
-            } else if self.instance_defs.contains(&name) {
+            } else if self.instance_defs.contains(&name)
+                || mutable.is_some()
+                || is_plain_member(&e, &name)
+            {
                 self.type_args()?
             } else {
                 self.skip_bracket_group();
@@ -5278,7 +5395,11 @@ impl Parser {
                     name
                 };
                 e = if self.is(&Tok::LParen) {
-                    self.bare_application(name, line)?
+                    let mut e = self.bare_application(name, line)?;
+                    if let Expr::Collection { targs: t, .. } = &mut e {
+                        *t = targs;
+                    }
+                    e
                 } else if name == "Try" && self.is(&Tok::LBrace) {
                     try_factory(&self.brace_arg()?, line)
                 } else {
@@ -5388,7 +5509,16 @@ impl Parser {
                 line,
             });
             if !targs.is_empty() {
-                e = self.type_applied(e, targs, line);
+                e = match mutable {
+                    // An ordering clause is read off the bare construction.
+                    Some(_) if !matches!(e, Expr::Method { .. }) || ordered => e,
+                    Some(owner) => Expr::Call {
+                        name: TYPED.to_string(),
+                        args: vec![e, Expr::Str(format!("{owner}[{}]", targs.join(", ")))],
+                        line,
+                    },
+                    None => self.type_applied(e, targs, line),
+                };
             }
         }
         Ok(e)
@@ -6776,6 +6906,13 @@ impl Parser {
     /// variable binding, `name @ pat` binder, typed `name: Type` / `_: Type`,
     /// constructor/extractor `Foo(x, …)`, or a tuple `(a, b)`.
     fn pattern_primary(&mut self) -> Result<Pattern, String> {
+        // `case scala.util.Success(x)`: the library's own names need no path.
+        while matches!(self.peek(), Tok::Ident(w) if w == "scala" || w == "util")
+            && self.peek_at(1) == &Tok::Dot
+        {
+            self.advance();
+            self.advance();
+        }
         match self.peek().clone() {
             Tok::Int(n) => {
                 self.advance();
@@ -7174,6 +7311,23 @@ fn wrap_arg_placeholders(e: Expr) -> Expr {
         return e;
     }
     wrap_placeholders(e)
+}
+
+/// The collection `recv.name` constructs when it is a factory of the mutable
+/// package: `mutable.Map` for both `mutable.Map[K, V](…)` and
+/// `mutable.Map.empty[K, V]`.
+fn mutable_instance(recv: &Expr, name: &str) -> Option<String> {
+    let kind = match recv {
+        Expr::Method {
+            recv: pkg,
+            name: kind,
+            args,
+            ..
+        } if name == "empty" && args.is_empty() && is_mutable_pkg(pkg) => kind,
+        _ if is_mutable_pkg(recv) => name,
+        _ => return None,
+    };
+    mutable_factory_name(kind).then(|| format!("mutable.{kind}"))
 }
 
 /// `Array.ofDim[T](d1, d2, …)`: the innermost dimension is `new Array[T](dN)`,
